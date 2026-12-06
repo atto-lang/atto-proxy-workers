@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+project(atto_proxy LANGUAGES CXX)
+add_library(atto_proxy INTERFACE)
+target_include_directories(atto_proxy INTERFACE include)
+target_compile_features(atto_proxy INTERFACE cxx_std_20)
