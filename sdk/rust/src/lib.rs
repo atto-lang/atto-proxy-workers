@@ -5,3 +5,5 @@ pub fn write_frame(w: &mut impl Write,b:&[u8])->io::Result<()> { if b.is_empty()
 #[cfg(test)] mod tests { use super::*; #[test] fn roundtrip(){let mut b=Vec::new();write_frame(&mut b,b"{}").unwrap();assert_eq!(read_frame(&mut &b[..]).unwrap(),b"{}");} #[test] fn reject(){assert!(read_frame(&mut &[0,16,0,1][..]).is_err());assert!(read_frame(&mut &[0,0,0,0][..]).is_err());assert!(read_frame(&mut &[0,0,0,2,1][..]).is_err());} }
 
 pub mod transport;
+
+pub mod host;
