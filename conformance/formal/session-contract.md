@@ -1,0 +1,3 @@
+# Proposed session contract
+
+Authenticate transport peers before accepting actor operations. A fresh session namespace must distinguish process restarts; actor references and request IDs are scoped to that namespace. Do not treat loopback or a claimed session ID as authentication. Reject cross-session references before registry lookup. The current local host has no session authentication and must not be exposed to untrusted peers. Wire-level 128-bit request IDs need an explicit mapping to the local monotonic u64 watermark. No automatic retry of non-idempotent requests. Running cancellation is cooperative and terminal response suppression is not handler interruption.
