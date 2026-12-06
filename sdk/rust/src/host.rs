@@ -2,7 +2,7 @@ use std::collections::{BTreeMap,VecDeque};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 pub struct ActorRef { pub id:u64,pub generation:u64 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Error { Limit, Stale, Full, Duplicate, Missing, Exhausted, NotRunning }
+pub enum Error { Limit, Stale, Full, Duplicate, Missing, Exhausted, NotRunning, HandlerPanicked, Cancelled }
 #[derive(Debug,PartialEq,Eq)]
 pub struct Message { pub request:Option<u64>, pub bytes:Vec<u8> }
 #[derive(Clone,Copy,PartialEq,Eq)]
