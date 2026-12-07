@@ -10,7 +10,7 @@ enum State { Queued, Running }
 struct Actor { generation:u64, queue:VecDeque<Message> }
 pub struct Host { actors:BTreeMap<u64,Actor>, pending:BTreeMap<u64,(ActorRef,State)>, last_request:u64, next:u64, max_actors:usize, max_queue:usize, max_pending:usize, max_bytes:usize, queued_bytes:usize }
 impl Host {
-pub fn new(max_actors:usize,max_queue:usize,max_pending:usize)->Self{Self{actors:BTreeMap::new(),pending:BTreeMap::new(),last_request:0,next:1,max_actors,max_queue,max_pending,max_bytes:usize::MAX,queued_bytes:0}}
+pub fn new(max_actors:usize,max_queue:usize,max_pending:usize)->Self{Self{actors:BTreeMap::new(),pending:BTreeMap::new(),last_request:0,next:1,max_actors,max_queue,max_pending,max_bytes:crate::MAX.saturating_mul(16),queued_bytes:0}}
 pub fn with_byte_budget(mut self,max_bytes:usize)->Self{self.max_bytes=max_bytes;self}
 pub fn queued_bytes(&self)->usize{self.queued_bytes}
 pub fn spawn(&mut self)->Result<ActorRef,Error>{if self.actors.len()>=self.max_actors{return Err(Error::Limit)}let id=self.next;self.next=id.checked_add(1).ok_or(Error::Exhausted)?;let a=ActorRef{id,generation:id};self.actors.insert(id,Actor{generation:id,queue:VecDeque::new()});Ok(a)}
