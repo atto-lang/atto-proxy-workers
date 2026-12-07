@@ -9,7 +9,7 @@ impl Inbox {
         db.execute_batch("PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS inbox (
                 id TEXT PRIMARY KEY, payload BLOB NOT NULL,
-                epoch INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0
+                epoch INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, deadline INTEGER NOT NULL DEFAULT 0
             );")?;
         Ok(Self(db))
     }
@@ -23,18 +23,19 @@ impl Inbox {
         Ok(stored == payload)
     }
 
-    /// Caller must establish lease eligibility before reclaiming.
-    pub fn claim(&mut self, key: &str) -> Result<Option<(i64, Vec<u8>)>> {
+    /// now is trusted coordinator time in milliseconds; must not regress.
+    pub fn claim(&mut self, key: &str, now: i64, ttl: i64) -> Result<Option<(i64, Vec<u8>)>> {
+        let Some(deadline) = now.checked_add(ttl).filter(|_| now >= 0 && ttl > 0) else { return Ok(None); };
         let tx = self.0.transaction()?;
-        let row = tx.query_row("UPDATE inbox SET epoch=epoch+1 WHERE id=? AND done=0 AND epoch<9223372036854775807 RETURNING epoch,payload", [key], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let row = tx.query_row("UPDATE inbox SET epoch=epoch+1, deadline=? WHERE id=? AND done=0 AND deadline<=? AND epoch<9223372036854775807 RETURNING epoch,payload", params![deadline,key,now], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         tx.commit()?;
         Ok(row)
     }
 
-    pub fn complete(&mut self, key: &str, epoch: i64) -> Result<bool> {
-        if epoch <= 0 { return Ok(false); }
+    pub fn complete(&mut self, key: &str, epoch: i64, now: i64) -> Result<bool> {
+        if epoch <= 0 || now < 0 { return Ok(false); }
         let tx = self.0.transaction()?;
-        let n = tx.execute("UPDATE inbox SET done=1 WHERE id=? AND epoch=? AND done=0", params![key,epoch])?;
+        let n = tx.execute("UPDATE inbox SET done=1 WHERE id=? AND epoch=? AND done=0 AND deadline>?", params![key,epoch,now])?;
         tx.commit()?;
         Ok(n == 1)
     }
