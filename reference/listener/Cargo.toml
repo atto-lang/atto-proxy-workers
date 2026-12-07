@@ -8,3 +8,10 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[lib]
+path = "delivery.rs"
+
+[[test]]
+name = "test_delivery"
+path = "test_delivery.rs"
