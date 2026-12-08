@@ -263,6 +263,7 @@ impl Inbox {
 
     /// Retire an explicitly requested terminal prefix, at most 256 identities.
     /// Call only with a dedicated sequential destination configured before use.
+    /// At most 256 identities may be retired ahead of destination acknowledgement.
     /// Terminal payloads are discarded. A cumulative grant can be regenerated
     /// after a lost response. Trusted operator must authorize retention deletion.
     pub fn retire_prefix(&mut self,through:i64,secret:&[u8;32])->Result<Option<[u8;32]>>{
@@ -274,6 +275,11 @@ impl Inbox {
         let floor=Self::retired(&tx)?;
         if through<floor || through>high || through-floor>256 {return Ok(None);}
         if through>floor {
+            // Acknowledgements remain usable even if an older database has excess lag.
+            // Reissuing the current grant is never blocked by this window.
+            Self::acknowledged(&tx)?;
+            let fits:bool=tx.query_row("SELECT ?-acknowledged<=256 FROM sequence_policy WHERE singleton=1 AND enabled=1",[through],|r|r.get(0))?;
+            if !fits {return Ok(None);}
             let end=format!("seq:{through:019}");
             let (rows,bytes,unfinished):(i64,i64,i64)=tx.query_row("SELECT count(*),coalesce(sum(length(CAST(id AS BLOB))+length(payload)),0),coalesce(sum(CASE WHEN done IN (1,3) THEN 0 ELSE 1 END),0) FROM inbox WHERE id<=?",[&end],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
             if rows!=through-floor || unfinished!=0 {return Ok(None);}
