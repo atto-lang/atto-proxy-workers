@@ -9,7 +9,7 @@ def extract(prefix):
 CLAIM=extract("UPDATE inbox SET epoch")
 FAIL=extract("UPDATE inbox SET deadline=0,next_eligible")
 EXPIRE=extract("UPDATE inbox SET done=2,deadline")
-CONFIRM=extract("UPDATE inbox SET done=3")
+CONFIRM=extract("UPDATE inbox SET done=3 WHERE")
 COMPLETE=extract("UPDATE inbox SET done=1")
 RENEW=extract("UPDATE inbox SET deadline=?")
 OBSERVE=extract("UPDATE coordinator_clock SET tick=? WHERE")

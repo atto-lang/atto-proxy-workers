@@ -73,6 +73,13 @@ impl Inbox {
         if !has_retry {
             tx.execute_batch("ALTER TABLE inbox ADD COLUMN next_eligible INTEGER NOT NULL DEFAULT 0 CHECK(next_eligible>=0);")?;
         }
+        // Offline migration: independent DLQ dispatcher fence; original delivery epoch is stable.
+        let dlq_schema: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('inbox') WHERE name='dlq_fence')", [], |r| r.get(0))?;
+        if !dlq_schema {
+            tx.execute_batch("ALTER TABLE inbox ADD COLUMN dlq_fence INTEGER NOT NULL DEFAULT 0 CHECK(dlq_fence>=0); ALTER TABLE inbox ADD COLUMN dlq_deadline INTEGER NOT NULL DEFAULT 0 CHECK(dlq_deadline>=0);")?;
+        }
+        tx.prepare("SELECT dlq_fence,dlq_deadline FROM inbox LIMIT 0")?;
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS inbox_dlq_deadline ON inbox(done,dlq_deadline);")?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS inbox_byte_policy (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), max_bytes INTEGER NOT NULL CHECK(max_bytes>0)
         );")?;
@@ -99,6 +106,8 @@ impl Inbox {
         tx.execute("INSERT OR IGNORE INTO dispatch_policy VALUES (1,?)", [max_active])?;
         let stored_active: i64 = tx.query_row("SELECT max_active FROM dispatch_policy WHERE singleton=1", [], |r| r.get(0))?;
         let tick: i64 = tx.query_row("SELECT tick FROM coordinator_clock WHERE singleton=1", [], |r| r.get(0))?;
+        let dlq_live: i64 = tx.query_row("SELECT count(*) FROM inbox WHERE done=2 AND dlq_deadline>?", [tick], |r| r.get(0))?;
+        if dlq_live > max_active { return Err(rusqlite::Error::InvalidQuery); }
         if stored_active != max_active || Self::active_count(&tx, tick)? > max_active {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -227,8 +236,36 @@ impl Inbox {
     pub fn confirm_dead_letter(&mut self, key: &str, epoch: i64) -> Result<bool> {
         if epoch <= 0 { return Ok(false); }
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Once leased dispatch has started, legacy confirmation cannot bypass its fence.
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE id=? AND dlq_fence>0)", [key], |r| r.get::<_,bool>(0))? { return Ok(false); }
         let n = tx.execute("UPDATE inbox SET done=3 WHERE id=? AND epoch=? AND done=2", params![key,epoch])?;
         tx.commit()?;
         Ok(n == 1)
+    }
+
+    /// Claim a pending dead-letter intent with a separate dispatcher fence.
+    /// The persisted max_active policy independently caps live DLQ leases;
+    /// normal delivery and DLQ each have that cap, not a combined cap.
+    pub fn claim_dead_letter(&mut self, key: &str, now: i64, ttl: i64) -> Result<Option<(i64,i64,Vec<u8>)>> {
+        let Some(deadline) = now.checked_add(ttl).filter(|_| now>=0 && ttl>0) else { return Ok(None); };
+        let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !Self::observe(&tx,now)? { return Ok(None); }
+        let cap:i64=tx.query_row("SELECT max_active FROM dispatch_policy WHERE singleton=1",[],|r| r.get(0))?;
+        let active:i64=tx.query_row("SELECT count(*) FROM inbox WHERE done=2 AND dlq_deadline>?",[now],|r| r.get(0))?;
+        if active>=cap { tx.commit()?; return Ok(None); }
+        let row=tx.query_row("UPDATE inbox SET dlq_fence=dlq_fence+1,dlq_deadline=? WHERE id=? AND done=2 AND dlq_deadline<=? AND dlq_fence<9223372036854775807 RETURNING epoch,dlq_fence,payload",params![deadline,key,now],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// Trusted adapter only: call after durable destination acceptance.
+    /// Fences local completion; destination must independently deduplicate (key,epoch).
+    pub fn confirm_leased_dead_letter(&mut self,key:&str,epoch:i64,fence:i64,now:i64)->Result<bool>{
+        if epoch<=0 || fence<=0 || now<0 { return Ok(false); }
+        let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !Self::observe(&tx,now)? { return Ok(false); }
+        let n=tx.execute("UPDATE inbox SET done=3,dlq_deadline=0 WHERE id=? AND epoch=? AND done=2 AND dlq_fence=? AND dlq_deadline>?",params![key,epoch,fence,now])?;
+        tx.commit()?;
+        Ok(n==1)
     }
 }

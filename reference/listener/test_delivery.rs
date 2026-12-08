@@ -373,3 +373,33 @@ fn recovery_saturates_deadline_and_settles_exhaustion() -> Result<()> {
     assert!(a.claim_recovered("edge",i64::MAX,1)?.is_none());
     Ok(())
 }
+
+#[test]
+fn dlq_dispatch_fences_survive_reopen_and_disable_legacy_confirmation() -> Result<()> {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("dlq-dispatch.db");
+    let mut a=Inbox::open_with_dispatch_limit(&path,None,10,100,1)?;
+    for key in ["a","b"] {
+        assert!(a.admit(key,b"x")?);
+        for now in 0..8 {
+            // use nondecreasing time across both message histories
+            let tick=if key=="a" {now} else {now+8};
+            assert_eq!(a.claim(key,tick,1)?.unwrap().0,now+1);
+        }
+        assert!(a.settle_exhausted(key,if key=="a" {8} else {16})?);
+    }
+    let (e,f,p)=a.claim_dead_letter("a",16,5)?.unwrap();
+    assert_eq!((e,f,p),(8,1,b"x".to_vec()));
+    assert!(a.claim_dead_letter("b",16,5)?.is_none());
+    assert!(!a.confirm_dead_letter("a",8)?);
+    drop(a);
+    let mut a=Inbox::open_with_dispatch_limit(&path,None,10,100,1)?;
+    assert!(a.claim_dead_letter("a",20,5)?.is_none());
+    assert!(!a.confirm_leased_dead_letter("a",8,1,21)?);
+    assert_eq!(a.claim_dead_letter("a",21,5)?.unwrap().1,2);
+    assert!(!a.confirm_leased_dead_letter("a",8,1,21)?);
+    assert!(!a.confirm_leased_dead_letter("a",7,2,21)?);
+    assert!(a.confirm_leased_dead_letter("a",8,2,21)?);
+    assert!(a.claim_dead_letter("b",21,5)?.is_some());
+    Ok(())
+}
