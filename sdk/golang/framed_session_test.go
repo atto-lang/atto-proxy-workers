@@ -39,11 +39,11 @@ func TestFramedAdapterBusyAndComplete(t *testing.T) {
 	if u != 4 || p != 4 || z {
 		t.Fatal(u, p, z)
 	}
-	if !s.Ack(a, 4) {
-		t.Fatal("ack")
+	if s.Ack(a, 4) {
+		t.Fatal("premature ack")
 	}
 	u, p, z = s.Outstanding()
-	if u != 0 || p != 4 || z {
+	if u != 4 || p != 4 || z {
 		t.Fatal(u, p, z)
 	}
 	buf := make([]byte, 4)
@@ -52,6 +52,9 @@ func TestFramedAdapterBusyAndComplete(t *testing.T) {
 	}
 	if e := <-done; e != nil {
 		t.Fatal(e)
+	}
+	if !s.Ack(a, 4) || s.Ack(a, 5) || s.Ack(a, 3) {
+		t.Fatal("completed offset gate")
 	}
 	go func() { done <- s.TrySend(b, []byte("xy")) }()
 	if v, e := ReadFrame(r); e != nil || string(v) != "xy" {

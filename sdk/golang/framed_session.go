@@ -21,6 +21,7 @@ type FramedSession struct {
 	mu             sync.Mutex
 	conn           net.Conn
 	ledger         *Ledger
+	completed      map[Handle]uint64
 	busy           bool
 	closeOnce      sync.Once
 	closeErr       error
@@ -32,7 +33,7 @@ func NewFramedSession(conn net.Conn, maxStreams int, maxBytes uint64) *FramedSes
 	if conn == nil || l == nil {
 		return nil
 	}
-	s := &FramedSession{conn: conn, ledger: l}
+	s := &FramedSession{conn: conn, ledger: l, completed: make(map[Handle]uint64)}
 	s.self = s
 	return s
 }
@@ -42,7 +43,11 @@ func (s *FramedSession) Open(d Direction, id, window uint64) (Handle, bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.ledger.Open(d, id, window)
+	h, ok := s.ledger.Open(d, id, window)
+	if ok {
+		s.completed[h] = 0
+	}
+	return h, ok
 }
 func (s *FramedSession) Ack(h Handle, offset uint64) bool {
 	if s == nil || s.self != s {
@@ -50,7 +55,9 @@ func (s *FramedSession) Ack(h Handle, offset uint64) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.ledger.Ack(h, offset)
+	// A trusted receiver must retry any ACK arriving before Write returns.
+	upper, ok := s.completed[h]
+	return ok && offset <= upper && s.ledger.Ack(h, offset)
 }
 func (s *FramedSession) Outstanding() (uint64, uint64, bool) {
 	if s == nil || s.self != s {
@@ -88,7 +95,11 @@ func (s *FramedSession) Retire(h Handle) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.closeConfirmed && s.ledger.RetireAfterDisposal(h)
+	if !s.closeConfirmed || !s.ledger.RetireAfterDisposal(h) {
+		return false
+	}
+	delete(s.completed, h)
+	return true
 }
 
 // TrySend has one writer per session: no waiting queue and no interleaved
@@ -130,6 +141,9 @@ func (s *FramedSession) TrySend(h Handle, payload []byte) error {
 	if !s.ledger.FinishFramedSend(p, uint64(written), err == nil) {
 		s.ledger.PoisonSession()
 		err = errors.New("framed receipt invariant")
+	}
+	if err == nil {
+		s.completed[h] += uint64(len(payload))
 	}
 	s.busy = false
 	s.mu.Unlock()

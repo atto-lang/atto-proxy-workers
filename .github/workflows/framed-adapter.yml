@@ -21,3 +21,7 @@ jobs:
           result=$(z3 -smt2 conformance/formal/framed-adapter.smt2)
           printf '%s\n' "$result"
           test "$result" = "$(printf 'unsat\n%.0s' 1 2 3 4 5 6; printf 'sat\n%.0s' 1 2 3 4)"
+      - run: |
+          result=$(z3 -smt2 conformance/formal/framed-ack.smt2)
+          printf '%s\n' "$result"
+          test "$result" = "$(printf 'unsat\n%.0s' 1 2 3 4; printf 'sat\n%.0s' 1 2)"
