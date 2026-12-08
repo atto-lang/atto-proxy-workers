@@ -572,3 +572,36 @@ fn shared_subscription_quota_covers_dlq_targeted_and_scheduled_claims() -> Resul
     assert!(matches!(a.claim_scheduled(9,5)?,Some(ScheduledClaim::Normal{key,..}) if key=="b-normal"));
     Ok(())
 }
+
+#[test]
+fn authenticated_confirmation_fences_legacy_and_stale_receipts_across_reopen()->Result<()> {
+    use atto_listener_reference::sign_destination_receipt;
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("auth.db");
+    let source=[83u8;32];let dest=[68u8;32];let secret=[7u8;32];
+    let mut a=Inbox::open(&path)?;
+    assert!(a.require_authenticated_receipts(source,dest,&secret)?);
+    assert!(!a.require_authenticated_receipts(source,[88;32],&secret)?);
+    assert!(a.admit("é\0😀",b"x")?);
+    for now in 0..8 {assert!(a.claim("é\0😀",now,1)?.is_some());}
+    assert!(a.settle_exhausted("é\0😀",8)?);
+    assert!(!a.confirm_dead_letter("é\0😀",8)?);
+    let (_,f,_)=a.claim_dead_letter("é\0😀",8,5)?.unwrap();
+    let old=sign_destination_receipt(&secret,&source,&dest,"é\0😀",8,f,b"x");
+    assert!(!a.confirm_leased_dead_letter("é\0😀",8,f,8)?);
+    assert!(!a.confirm_authenticated_dead_letter("é\0😀",8,f,8,&secret,&[0;32])?);
+    drop(a);
+    let mut a=Inbox::open(&path)?;
+    assert!(a.require_authenticated_receipts(source,dest,&secret)?);
+    assert!(!a.require_authenticated_receipts(source,dest,&[8;32])?);
+    assert!(!a.confirm_authenticated_dead_letter("é\0😀",8,f,13,&secret,&old)?);
+    let (_,fresh,_)=a.claim_dead_letter("é\0😀",13,5)?.unwrap();
+    assert!(!a.confirm_authenticated_dead_letter("é\0😀",8,fresh,13,&secret,&old)?);
+    let wrong=sign_destination_receipt(&secret,&source,&dest,"é\0😀",8,fresh,b"y");
+    assert!(!a.confirm_authenticated_dead_letter("é\0😀",8,fresh,13,&secret,&wrong)?);
+    let tag=sign_destination_receipt(&secret,&source,&dest,"é\0😀",8,fresh,b"x");
+    assert!(!a.confirm_authenticated_dead_letter("é\0😀",8,fresh,13,&[8;32],&tag)?);
+    assert!(a.confirm_authenticated_dead_letter("é\0😀",8,fresh,13,&secret,&tag)?);
+    assert!(!a.confirm_authenticated_dead_letter("é\0😀",8,fresh,13,&secret,&tag)?);
+    Ok(())
+}

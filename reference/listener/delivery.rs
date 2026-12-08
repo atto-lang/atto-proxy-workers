@@ -4,6 +4,10 @@ use std::time::Duration;
 
 pub struct Inbox(Connection);
 
+mod receipt;
+pub use receipt::sign_destination_receipt;
+use receipt::{ReceiptPolicy, verify_receipt};
+
 #[derive(Debug,PartialEq,Eq)]
 pub enum ScheduledClaim {
     Normal { key:String, epoch:i64, payload:Vec<u8> },
@@ -181,6 +185,15 @@ impl Inbox {
             let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE id=? AND done=? AND ((done=0 AND deadline=0 AND epoch<8 AND next_eligible<=?) OR (done=2 AND dlq_deadline<=? AND dlq_fence<9223372036854775807)))",params![key,kind,tick,tick],|r|r.get(0))?;
             if !valid { return Err(rusqlite::Error::InvalidQuery); }
         }
+        let auth_exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipt_policy')",[],|r|r.get(0))?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS receipt_policy (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            source BLOB, destination BLOB, key_commitment BLOB,
+            CHECK((source IS NULL AND destination IS NULL AND key_commitment IS NULL) OR
+            (typeof(source)='blob' AND length(source)=32 AND typeof(destination)='blob' AND length(destination)=32 AND typeof(key_commitment)='blob' AND length(key_commitment)=32))
+        );")?;
+        if !auth_exists {tx.execute("INSERT INTO receipt_policy(singleton) VALUES(1)",[])?;}
+        Self::receipt_policy(&tx)?;
         tx.commit()?;
         Ok(Self(db))
     }
@@ -358,11 +371,60 @@ impl Inbox {
         self.0.query_row("SELECT epoch,payload FROM inbox WHERE id=? AND done=2", [key], |r| Ok((r.get(0)?,r.get(1)?))).optional()
     }
 
+    fn receipt_policy(tx:&rusqlite::Transaction<'_>)->Result<Option<ReceiptPolicy>> {
+        let (source,destination,commitment):(Option<Vec<u8>>,Option<Vec<u8>>,Option<Vec<u8>>)=tx.query_row(
+            "SELECT source,destination,key_commitment FROM receipt_policy WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        match (source,destination,commitment) {
+            (None,None,None)=>Ok(None),
+            (Some(s),Some(d),Some(c))=>Ok(Some(ReceiptPolicy{
+                source:s.try_into().map_err(|_|rusqlite::Error::InvalidQuery)?,
+                destination:d.try_into().map_err(|_|rusqlite::Error::InvalidQuery)?,
+                commitment:c.try_into().map_err(|_|rusqlite::Error::InvalidQuery)?,
+            })),
+            _=>Err(rusqlite::Error::InvalidQuery),
+        }
+    }
+
+    /// Trusted offline configuration. Use independent random 32-byte IDs and key.
+    /// Irreversible with this API; only a commitment to the key is stored.
+    pub fn require_authenticated_receipts(&mut self,source:[u8;32],destination:[u8;32],secret:&[u8;32])->Result<bool>{
+        if source==destination || source==[0;32] || destination==[0;32] {return Ok(false);}
+        let policy=ReceiptPolicy::new(source,destination,secret);
+        let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ok=match Self::receipt_policy(&tx)? {
+            Some(existing)=>existing==policy,
+            None=>tx.execute("UPDATE receipt_policy SET source=?,destination=?,key_commitment=? WHERE singleton=1 AND source IS NULL",params![&source[..],&destination[..],&policy.commitment[..]])?==1,
+        };
+        tx.commit()?;
+        Ok(ok)
+    }
+
+    /// Authenticate the destination's durable acceptance for exactly this lease.
+    /// A trusted destination must sign only after committing its deduplication/effect transaction.
+    pub fn confirm_authenticated_dead_letter(&mut self,key:&str,epoch:i64,fence:i64,now:i64,secret:&[u8;32],tag:&[u8;32])->Result<bool>{
+        if epoch<=0 || fence<=0 || now<0 {return Ok(false);}
+        let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(policy)=Self::receipt_policy(&tx)? else {return Ok(false);};
+        if !policy.matches_key(secret) {return Ok(false);}
+        let payload:Option<Vec<u8>>=tx.query_row("SELECT payload FROM inbox WHERE id=? AND epoch=? AND done=2 AND dlq_fence=? AND dlq_deadline>?",params![key,epoch,fence,now],|r|r.get(0)).optional()?;
+        let Some(payload)=payload else {return Ok(false);};
+        if !verify_receipt(secret,&policy.source,&policy.destination,key,epoch,fence,&payload,tag) {return Ok(false);}
+        if !Self::observe(&tx,now)? {return Ok(false);}
+        let ok=Self::finish_dlq(&tx,key,epoch,fence,now)?;
+        tx.commit()?;
+        Ok(ok)
+    }
+
+    fn finish_dlq(tx:&rusqlite::Transaction<'_>,key:&str,epoch:i64,fence:i64,now:i64)->Result<bool>{
+        Ok(tx.execute("UPDATE inbox SET done=3,dlq_deadline=0 WHERE id=? AND epoch=? AND done=2 AND dlq_fence=? AND dlq_deadline>?",params![key,epoch,fence,now])?==1)
+    }
+
     /// Call only after the destination durably accepts the dead-letter record.
     /// Retain the original tombstone and usage charge.
     pub fn confirm_dead_letter(&mut self, key: &str, epoch: i64) -> Result<bool> {
         if epoch <= 0 { return Ok(false); }
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if Self::receipt_policy(&tx)?.is_some() {return Ok(false);}
         // A reserved pending intent cannot disappear through the legacy API.
         if Self::reservation(&tx)?.is_some_and(|(k,kind)|k==key&&kind==2) {return Ok(false);}
         // Once leased dispatch has started, legacy confirmation cannot bypass its fence.
@@ -391,8 +453,9 @@ impl Inbox {
         if epoch<=0 || fence<=0 || now<0 { return Ok(false); }
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !Self::observe(&tx,now)? { return Ok(false); }
-        let n=tx.execute("UPDATE inbox SET done=3,dlq_deadline=0 WHERE id=? AND epoch=? AND done=2 AND dlq_fence=? AND dlq_deadline>?",params![key,epoch,fence,now])?;
+        if Self::receipt_policy(&tx)?.is_some() {return Ok(false);}
+        let ok=Self::finish_dlq(&tx,key,epoch,fence,now)?;
         tx.commit()?;
-        Ok(n==1)
+        Ok(ok)
     }
 }
