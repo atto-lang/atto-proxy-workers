@@ -144,6 +144,7 @@ jobs:
           cat /tmp/atto-anchor-v3.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-anchor-v3.txt").read_text().split() == ["unsat"]*8 + ["sat"]*3'
       - run: TMPDIR=/dev/shm python3 conformance/formal/fifo_writer.py
+      - run: TMPDIR=/dev/shm python3 conformance/formal/fifo_races.py
       - name: Verify bounded FIFO writer queue
         run: |
           z3 -smt2 conformance/formal/fifo_writer.smt2 > /tmp/atto-fifo-writer.txt
