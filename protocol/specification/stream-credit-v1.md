@@ -1,0 +1,7 @@
+# Cumulative stream credit v1 (proposed reference)
+
+Per authenticated session, actor generation, stream identity and direction, keep a single serialized owner of (window W, sent S, acknowledged A, closed). Start at S=A=0. Acknowledgments are absolute cumulative consumed-byte offsets, not additive grants. Reserve positive n only if n<=W-(S-A) and n<=UINT64_MAX-S. Accept ACK a only if A<=a<=S. Duplicate current ACK is idempotent; older ACK rejects. Close is terminal; new session/stream must have a fresh identity. Failed operations leave all state unchanged. No counter wrap or automatic replay.
+
+Induction: initially 0<=A<=S and S-A<=W. Reserve preserves A<=S and increases outstanding by at most remaining window, without overflow. ACK preserves A<=S and cannot increase outstanding. Close leaves counters unchanged and prevents future mutation. Thus credit conservation holds for serialized transitions given the authenticated binding and valid initialization. This does not prove network authentication, actual receiver consumption, thread safety, end-to-end stream ordering, aggregate memory or liveness. Runtime must independently enforce those.
+
+Go local evidence: source blob 9a9d8a7c80d28d0b4ae04312e5ae766b020112a0, test blob ab6670f11ebb2c75d93d3487fbc8d755b8fa7baa, isolated module go test -v: 187 reachable states across windows 0..4; 3822 implementation/model comparisons up to eight operations; separate u64 overflow/replay/close test passed. Hosted exact-head CI and other language/backend implementations pending.
