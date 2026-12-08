@@ -38,4 +38,74 @@ def main():
             checks+=1
     assert all(mutants),mutants
     print(f"{checks} scheduler comparisons; mutant divergences {mutants}")
-if __name__=="__main__":main()
+def transactional_checks():
+    import os,tempfile,threading
+    claim=extract("UPDATE inbox SET epoch")
+    def init(path,mode):
+        db=sqlite3.connect(path,isolation_level=None)
+        db.execute("PRAGMA journal_mode="+mode)
+        db.executescript("CREATE TABLE inbox(id TEXT PRIMARY KEY,done INTEGER,deadline INTEGER,next_eligible INTEGER,epoch INTEGER,dlq_deadline INTEGER,dlq_fence INTEGER,payload BLOB); INSERT INTO inbox VALUES('a',0,0,0,0,0,0,X'78'),('b',0,0,0,0,0,0,X'79'); CREATE TABLE dispatch_scheduler(singleton INTEGER PRIMARY KEY,cursor TEXT,reserved_id TEXT,reserved_kind INTEGER); INSERT INTO dispatch_scheduler VALUES(1,'',NULL,NULL);")
+        db.close()
+    with tempfile.TemporaryDirectory() as tmp:
+        for mode,phase,committed in itertools.product(("DELETE","WAL"),("reserve","consume"),(False,True)):
+            path=str(Path(tmp)/f"{mode}-{phase}-{committed}.db")
+            init(path,mode)
+            pid=os.fork()
+            if pid==0:
+                db=sqlite3.connect(path,isolation_level=None)
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("BEGIN IMMEDIATE")
+                assert db.execute(reserve,("a",0)).rowcount==1
+                if phase=="consume":
+                    assert db.execute(claim,(5,"a",0,0)).fetchone()==(1,b"x")
+                    assert db.execute(consume,("a","a",0)).rowcount==1
+                if committed: db.execute("COMMIT")
+                os._exit(73)
+            _,status=os.waitpid(pid,0)
+            assert os.waitstatus_to_exitcode(status)==73
+            db=sqlite3.connect(path)
+            state=db.execute("SELECT cursor,reserved_id,reserved_kind FROM dispatch_scheduler").fetchone()
+            row=db.execute("SELECT epoch,deadline FROM inbox WHERE id='a'").fetchone()
+            assert state==(("a",None,None) if committed and phase=="consume" else ("","a",0) if committed else ("",None,None))
+            assert row==((1,5) if committed and phase=="consume" else (0,0))
+            assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
+            db.close()
+            print("PASS",mode,phase,committed)
+        for mode in ("DELETE","WAL"):
+            path=str(Path(tmp)/f"{mode}-race.db")
+            init(path,mode)
+            gate=threading.Barrier(4)
+            results=[];errors=[]
+            def worker():
+                try:
+                    db=sqlite3.connect(path,isolation_level=None,timeout=5)
+                    gate.wait(5)
+                    db.execute("BEGIN IMMEDIATE")
+                    pair=db.execute(read).fetchone()
+                    if pair[0] is None:
+                        cursor=db.execute("SELECT cursor FROM dispatch_scheduler").fetchone()[0]
+                        pair=db.execute(select,(0,0,cursor)).fetchone()
+                        if pair: assert db.execute(reserve,pair).rowcount==1
+                    ok=False
+                    if pair and db.execute("SELECT count(*) FROM inbox WHERE done=0 AND deadline>0").fetchone()[0]<1:
+                        assert db.execute(claim,(5,pair[0],0,0)).fetchone()
+                        assert db.execute(consume,(pair[0],*pair)).rowcount==1
+                        ok=True
+                    db.execute("COMMIT")
+                    db.close()
+                    results.append(ok)
+                except Exception as e:
+                    errors.append(e)
+            workers=[threading.Thread(target=worker,daemon=True) for _ in range(4)]
+            for t in workers:t.start()
+            for t in workers:t.join(10)
+            assert not errors and len(results)==4 and sum(results)==1,(errors,results)
+            db=sqlite3.connect(path)
+            assert db.execute(read).fetchone()==("b",0)
+            assert db.execute("SELECT cursor FROM dispatch_scheduler").fetchone()==("a",)
+            assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
+            db.close()
+            print("PASS four competing schedulers",mode)
+if __name__=="__main__":
+    main()
+    transactional_checks()
