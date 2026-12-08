@@ -158,3 +158,41 @@ fn invalid_capacity_and_racing_admission() -> Result<()> {
     assert_eq!(handles.into_iter().map(|h| h.join().unwrap() as usize).sum::<usize>(),1);
     Ok(())
 }
+
+#[test]
+fn byte_limit_counts_utf8_and_nul_and_tombstones() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bytes.db");
+    let mut a = Inbox::open_with_limits(&path, None, 10, 5)?;
+    assert!(a.admit("é\0", b"ab")?); // 3 UTF-8 key bytes + 2 payload bytes
+    assert!(a.admit("é\0", b"ab")?);
+    assert!(!a.admit("é\0", b"ac")?);
+    assert!(!a.admit("z", b"")?);
+    let (e, _) = a.claim("é\0", 0, 10)?.unwrap();
+    assert!(a.complete("é\0", e, 1)?);
+    drop(a);
+    assert!(Inbox::open_with_limits(&path, None, 10, 6).is_err());
+    let mut b = Inbox::open_with_limits(&path, None, 10, 5)?;
+    assert!(b.admit("é\0", b"ab")?);
+    assert!(!b.admit("z", b"")?);
+    Ok(())
+}
+
+#[test]
+fn byte_limit_serializes_concurrent_admission() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("byte-race.db");
+    drop(Inbox::open_with_limits(&path, None, 10, 3)?);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let handles: Vec<_> = ["a","b"].into_iter().map(|key| {
+        let path = path.clone();
+        let barrier = barrier.clone();
+        std::thread::spawn(move || {
+            let mut db = Inbox::open_with_limits(path, None, 10, 3).unwrap();
+            barrier.wait();
+            db.admit(key, b"xx").unwrap()
+        })
+    }).collect();
+    assert_eq!(handles.into_iter().map(|h| h.join().unwrap() as usize).sum::<usize>(),1);
+    Ok(())
+}
