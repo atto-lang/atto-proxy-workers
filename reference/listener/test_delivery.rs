@@ -34,3 +34,86 @@ use rusqlite::Result;
         assert_eq!(a.claim("q:1", 0, 10)?.unwrap().1, b"a");
         Ok(())
     }
+
+#[test]
+fn renew_and_clock_regression_after_reopen() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clock.db");
+    let mut a = Inbox::open(&path)?;
+    assert!(a.admit("q", b"x")?);
+    let (old, _) = a.claim("q", 5, 5)?.unwrap();
+    assert!(!a.renew("q", old, 6, 4)?);
+    assert!(a.renew("q", old, 7, 10)?);
+    assert!(a.claim("q", 16, 1)?.is_none());
+    drop(a);
+    let mut b = Inbox::open(&path)?;
+    assert!(!b.complete("q", old, 15)?);
+    assert!(!b.renew("q", old, 17, 10)?);
+    assert!(!b.complete("q", old, 16)?);
+    let (new, _) = b.claim("q", 17, 5)?.unwrap();
+    assert!(new > old);
+    assert!(!b.renew("q", old, 18, 10)?);
+    assert!(!b.complete("q", old, 18)?);
+    assert!(b.complete("q", new, 18)?);
+    assert!(!b.renew("q", new, 18, 10)?);
+    Ok(())
+}
+
+#[test]
+fn invalid_duration_and_overflow() -> Result<()> {
+    let mut a = Inbox::open(":memory:")?;
+    assert!(a.admit("q", b"x")?);
+    assert!(a.claim("q", -1, 1)?.is_none());
+    assert!(a.claim("q", 0, 0)?.is_none());
+    assert!(a.claim("q", i64::MAX, 1)?.is_none());
+    let (e, _) = a.claim("q", 0, 1)?.unwrap();
+    assert!(!a.renew("q", e, 0, -1)?);
+    assert!(!a.renew("q", e, 1, i64::MAX)?);
+    assert!(a.complete("q", e, 0)?);
+    Ok(())
+}
+
+#[test]
+fn legacy_migration_requires_trusted_floor() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    {
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch("CREATE TABLE inbox(id TEXT PRIMARY KEY,payload BLOB NOT NULL,epoch INTEGER NOT NULL,done INTEGER NOT NULL,deadline INTEGER NOT NULL);
+            INSERT INTO inbox VALUES('q',X'61',1,0,10);")?;
+    }
+    assert!(Inbox::open(&path).is_err());
+    assert!(Inbox::open_with_trusted_floor(&path,-1).is_err());
+    let mut a = Inbox::open_with_trusted_floor(&path,10)?;
+    assert!(!a.complete("q",1,9)?);
+    let (epoch,_) = a.claim("q",10,5)?.unwrap();
+    assert_eq!(epoch,2);
+    drop(a);
+    let mut b = Inbox::open_with_trusted_floor(&path,0)?;
+    assert!(!b.complete("q",epoch,9)?);
+    assert!(b.complete("q",epoch,10)?);
+    Ok(())
+}
+
+#[test]
+fn concurrent_claim_has_one_winner() -> Result<()> {
+    use std::sync::{Arc, Barrier};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("concurrent.db");
+    let mut a = Inbox::open(&path)?;
+    assert!(a.admit("q",b"x")?);
+    drop(a);
+    let gate = Arc::new(Barrier::new(2));
+    let handles: Vec<_> = (0..2).map(|_| {
+        let p = path.clone();
+        let g = gate.clone();
+        std::thread::spawn(move || {
+            let mut db = Inbox::open(p).expect("open");
+            g.wait();
+            db.claim("q",0,10).expect("claim").is_some()
+        })
+    }).collect();
+    let winners = handles.into_iter().map(|h| h.join().unwrap() as usize).sum::<usize>();
+    assert_eq!(winners,1);
+    Ok(())
+}
