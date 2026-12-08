@@ -168,6 +168,7 @@ jobs:
       - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_completion.py
       - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_races.py
       - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_retirement.py
+      - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_auth.py
       - name: Verify writer retirement invariants
         run: |
           z3 -smt2 conformance/formal/writer_retirement.smt2 > /tmp/atto-writer-retire.txt

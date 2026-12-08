@@ -49,7 +49,7 @@ def verify():
             c=subprocess.run([sys.executable,__file__,'child',p,phase],timeout=5);assert c.returncode==73
             db=connect(p);assert snap(db)==(model(before,('retire',0,1))[1] if phase=='commit' else before);assert db.execute('PRAGMA integrity_check').fetchone()==('ok',)
             f=snap(db)[0];assert retire(db,f,1)[0];assert actual(db,('complete',1,1))[0] is False;assert actual(db,('enqueue',1,2))[0];db.close();crashes+=1
-    db=connect();init(db);db.execute('UPDATE writer_policy SET high=257,capacity=257');db.executemany(SQL['EFFECT'],[(i,1) for i in range(1,258)])
+    db=connect();init(db);db.execute('UPDATE writer_policy_v2 SET high=257,capacity=257');db.executemany(SQL['EFFECT'],[(i,1) for i in range(1,258)])
     assert db.execute(SQL['RETAINED'],(257,)).fetchone()==(257,);assert db.execute(SQL['RETAINED'],(256,)).fetchone()==(256,)
     print('CRASH',crashes,'BATCH_COUNT_BOUNDARY',2)
 if __name__=='__main__':

@@ -7,11 +7,11 @@ MAX=3;CAP=2
 def connect(path=':memory:'):
     return sqlite3.connect(path,isolation_level=None,timeout=5)
 def init(db):
-    db.executescript(SQL['SCHEMA']);db.execute('INSERT INTO writer_policy VALUES(1,0,?)',(CAP,))
+    db.executescript(SQL['SCHEMA']);db.execute('INSERT INTO writer_policy_v2 VALUES(1,0,?)',(CAP,))
 def state(db):
     return (db.execute(SQL['READ']).fetchone()[0],tuple(db.execute('SELECT * FROM writer_pending ORDER BY ticket')),tuple(db.execute('SELECT * FROM writer_effect ORDER BY ticket')))
 def load(db,s):
-    h,p,e=s;db.execute('UPDATE writer_policy SET high=?',(h,));db.execute('DELETE FROM writer_pending');db.execute('DELETE FROM writer_effect');db.executemany(SQL['ENQUEUE'],p);db.executemany(SQL['EFFECT'],e)
+    h,p,e=s;db.execute('UPDATE writer_policy_v2 SET high=?',(h,));db.execute('DELETE FROM writer_pending');db.execute('DELETE FROM writer_effect');db.executemany(SQL['ENQUEUE'],p);db.executemany(SQL['EFFECT'],e)
 def actual(db,a,crash=None,mut=None):
     k,t,o=a;db.execute('BEGIN IMMEDIATE');ok=False
     h,cap=db.execute(SQL['READ']).fetchone();used=db.execute(SQL['COUNT']).fetchone()[0]
