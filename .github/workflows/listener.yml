@@ -49,4 +49,9 @@ jobs:
       - run: python3 reference/listener/verify_destination_retirement.py
       - run: python3 reference/listener/verify_retirement_window.py
       - run: python3 reference/listener/verify_checkpoint_gate.py
+      - name: Verify live checkpoint gate induction
+        run: |
+          z3 -smt2 conformance/formal/live_gate.smt2 > /tmp/atto-live-gate.txt
+          cat /tmp/atto-live-gate.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-live-gate.txt").read_text().split() == ["unsat"]*6 + ["sat"]*3'
       - run: cargo test --manifest-path reference/listener/Cargo.toml
