@@ -130,6 +130,8 @@ impl Inbox {
         tx.execute_batch("CREATE TABLE IF NOT EXISTS dispatch_byte_policy (singleton INTEGER PRIMARY KEY CHECK(singleton=1), max_active_bytes INTEGER NOT NULL CHECK(typeof(max_active_bytes)='integer' AND max_active_bytes>0));")?;
         tx.execute("INSERT OR IGNORE INTO dispatch_byte_policy VALUES (1,?)",[max_active_bytes])?;
         let stored_active_bytes:i64=tx.query_row("SELECT max_active_bytes FROM dispatch_byte_policy WHERE singleton=1",[],|r|r.get(0))?;
+        let impossible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE done IN (0,2) AND length(payload)>?)",[max_active_bytes],|r|r.get(0))?;
+        if impossible { return Err(rusqlite::Error::InvalidQuery); }
         let (active,active_bytes)=Self::live_usage(&tx,tick)?;
         if stored_active != max_active || stored_active_bytes != max_active_bytes || active>max_active || active_bytes>max_active_bytes {
             return Err(rusqlite::Error::InvalidQuery);
@@ -150,6 +152,9 @@ impl Inbox {
             tx.commit()?;
             return Ok(same);
         }
+        // New messages must be dispatchable under the immutable active byte policy.
+        let dispatch_cap:i64=tx.query_row("SELECT max_active_bytes FROM dispatch_byte_policy WHERE singleton=1",[],|r|r.get(0))?;
+        if i64::try_from(payload.len()).map_or(true,|n|n>dispatch_cap) { return Ok(false); }
         // Reserve exactly once, in the same immediate transaction as insertion.
         if tx.execute("UPDATE inbox_usage SET rows_used=rows_used+1, bytes_used=bytes_used+? WHERE singleton=1 AND rows_used < (SELECT max_rows FROM inbox_policy WHERE singleton=1) AND bytes_used <= (SELECT max_bytes FROM inbox_byte_policy WHERE singleton=1)-?", params![incoming,incoming])? != 1 { return Ok(false); }
         tx.execute("INSERT INTO inbox(id,payload) VALUES (?,?)", params![key,payload])?;

@@ -439,3 +439,21 @@ fn active_count_is_shared_even_with_zero_payload() -> Result<()> {
     assert!(a.claim_dead_letter("dead",9,5)?.is_some());
     Ok(())
 }
+
+#[test]
+fn oversized_new_admission_and_impossible_legacy_migration_fail_closed() -> Result<()> {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("oversize.db");
+    let mut a=Inbox::open_with_dispatch_budgets(&path,None,10,100,2,3)?;
+    assert!(!a.admit("oversized",b"xxxx")?);
+    assert!(a.admit("fits",b"xxx")?);
+    assert!(a.admit("fits",b"xxx")?);
+    drop(a);
+    let db=rusqlite::Connection::open(&path)?;
+    db.execute_batch("DROP TABLE dispatch_byte_policy;")?;
+    drop(db);
+    assert!(Inbox::open_with_dispatch_budgets(&path,None,10,100,2,2).is_err());
+    let mut a=Inbox::open_with_dispatch_budgets(&path,None,10,100,2,3)?;
+    assert!(a.claim("fits",0,1)?.is_some());
+    Ok(())
+}
