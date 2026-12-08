@@ -9,6 +9,8 @@ mod checkpoint;
 pub use checkpoint::{SourceCheckpoint,DestinationCheckpoint};
 mod destination;
 pub use destination::Destination;
+mod writer_completion;
+pub use writer_completion::WriterCompletion;
 pub use receipt::{sign_destination_receipt,LeaseTokenV2,ReceiptDomainV2,sign_v2,verify_v2};
 use receipt::{ReceiptPolicy, verify_receipt};
 
