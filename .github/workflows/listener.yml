@@ -94,4 +94,10 @@ jobs:
           z3 -smt2 conformance/formal/atomic_install.smt2 > /tmp/atto-atomic-install.txt
           cat /tmp/atto-atomic-install.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-atomic-install.txt").read_text().split() == ["unsat"]*7 + ["sat"]*4'
+      - run: TMPDIR=/dev/shm python3 conformance/formal/provisioned_install.py
+      - name: Verify provisioned snapshot contract
+        run: |
+          z3 -smt2 conformance/formal/provisioned_install.smt2 > /tmp/atto-provisioned-install.txt
+          cat /tmp/atto-provisioned-install.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-provisioned-install.txt").read_text().split() == ["unsat"]*7 + ["sat"]*3'
       - run: cargo test --manifest-path reference/listener/Cargo.toml
