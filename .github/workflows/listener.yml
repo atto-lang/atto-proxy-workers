@@ -184,4 +184,5 @@ jobs:
           z3 -smt2 conformance/formal/atomic_writer_completion.smt2 > /tmp/atto-atomic-writer.txt
           cat /tmp/atto-atomic-writer.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-atomic-writer.txt").read_text().split() == ["unsat"]*9 + ["sat"]*4'
+      - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_authority.py
       - run: cargo test --manifest-path reference/listener/Cargo.toml
