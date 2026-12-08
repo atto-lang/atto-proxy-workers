@@ -31,6 +31,6 @@ use rusqlite::Result;
         assert!(!a.admit("q:1", b"b")?);
         assert!(a.claim("missing", 0, 10)?.is_none());
         assert!(!a.complete("missing", 1, 0)?);
-        assert_eq!(a.claim("q:1")?.unwrap().1, b"a");
+        assert_eq!(a.claim("q:1", 0, 10)?.unwrap().1, b"a");
         Ok(())
     }

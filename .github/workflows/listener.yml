@@ -1,0 +1,11 @@
+name: Listener reference
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  delivery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --manifest-path reference/listener/Cargo.toml

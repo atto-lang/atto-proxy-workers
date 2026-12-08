@@ -1,0 +1,3 @@
+# Reference host lifecycle
+
+Accepted request IDs are strictly increasing nonzero u64 values per host instance. Failed admission does not advance the watermark. Queued -> Running on receive; Running -> absent on completion; Queued or Running -> absent on cancellation or stop. Completion before receive is rejected. Running cancellation suppresses completion but does not interrupt user code. Host restart requires a new authenticated session identity; wire mapping is not implemented. The watermark prevents replay without an unbounded tombstone set. This is a design invariant, not an executed proof.
