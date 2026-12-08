@@ -18,3 +18,10 @@ jobs:
         working-directory: sdk/golang
       - run: go test -race -count=10 -timeout=60s ./... && go vet ./...
         working-directory: sdk/golang
+      - run: |
+          sudo apt-get update && sudo apt-get install -y z3
+          for model in ack-envelope role-ack-lifecycle; do
+            result=$(z3 -smt2 "conformance/formal/$model.smt2")
+            printf '%s\n' "$result"
+            test "$result" = "$(printf 'unsat\n%.0s' 1 2 3 4 5 6 7; printf 'sat\n%.0s' 1 2 3)"
+          done
