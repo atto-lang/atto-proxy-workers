@@ -56,3 +56,35 @@ impl ScopedWriterAuthority{
 #[cfg(test)]
 mod tests{use super::*;use crate::{WriterCompletion,WriterAuthority,sign_writer_grant};
 #[test]fn roles_and_legacy_are_excluded()->Result<()>{let dir=tempfile::tempdir().unwrap();let p=dir.path().join("queue");let id=[83;32];let old=[7;32];let worker=[8;32];let supervisor=[9;32];let mut legacy=WriterCompletion::provision(&p,2,&id,&old)?;assert_eq!(legacy.enqueue(0,1)?,Some(1));let mut v3=WriterAuthority::activate(&p,id,&old)?;assert!(ScopedWriterAuthority::activate(&p,id,&old,&worker,&worker).is_err());let mut a=ScopedWriterAuthority::activate(&p,id,&old,&worker,&supervisor)?;assert!(v3.apply(&old,&sign_writer_grant(&old,&id,1,WriterOp::Complete,1,1)).is_err());assert!(!a.apply(&worker,&sign_scoped_writer_grant(&worker,&id,1,WriterOp::Rotate,0,0))?);assert!(!a.apply(&supervisor,&sign_scoped_writer_grant(&supervisor,&id,1,WriterOp::Complete,1,1))?);let grant=sign_scoped_writer_grant(&worker,&id,1,WriterOp::Complete,1,1);assert!(a.apply(&worker,&grant)?);assert!(a.apply(&worker,&grant)?);assert!(a.apply(&supervisor,&sign_scoped_writer_grant(&supervisor,&id,1,WriterOp::Rotate,0,0))?);assert!(!a.apply(&worker,&grant)?);assert!(a.apply(&supervisor,&sign_scoped_writer_grant(&supervisor,&id,2,WriterOp::Retire,0,1))?);assert!(ScopedWriterAuthority::activate(&p,id,&old,&worker,&supervisor).is_ok());Ok(())}}
+const REKEY:&str="UPDATE writer_roles SET worker=? WHERE id=1 AND worker=?";
+fn rekey_mac(key:&[u8;32],id:&[u8;32],expected:i64,next:&[u8])->Hmac<Sha256>{let mut m=mac(key,b"atto.listener.writer.rekey.v1\0",id);m.update(&expected.to_be_bytes());m.update(next);m}
+/// Supervisor authorizes exactly one new worker key and current generation.
+pub fn sign_worker_rekey(supervisor:&[u8;32],id:&[u8;32],expected:i64,new_worker:&[u8;32])->[u8;32]{let c=mac(new_worker,role_domain(WriterOp::Complete),id).finalize().into_bytes();rekey_mac(supervisor,id,expected,&c).finalize().into_bytes().into()}
+impl ScopedWriterAuthority{
+    /// Atomically revoke the current worker key and all previous-generation grants.
+    /// Trusted host must supply a fresh independent key, never a previously exposed key.
+    pub fn rekey_worker(&mut self,supervisor:&[u8;32],expected:i64,new_worker:&[u8;32],tag:&[u8;32])->Result<bool>{
+        if expected<=0||expected==i64::MAX||*new_worker==[0;32]||new_worker==supervisor{return Ok(false);}
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        roster(&tx,true)?;let(_,_,_,g)=state(&tx)?;
+        if expected!=g||!role_binding(&tx,&self.id,supervisor,WriterOp::Rotate)?{return Ok(false);}
+        let (_,old,_):(Vec<u8>,Vec<u8>,Vec<u8>)=tx.query_row(ROLE_READ,[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let next=mac(new_worker,role_domain(WriterOp::Complete),&self.id).finalize().into_bytes();
+        if old.as_slice()==&next[..]||rekey_mac(supervisor,&self.id,expected,&next).verify_slice(tag).is_err(){return Ok(false);}
+        if tx.execute(REKEY,params![&next[..],&old[..]])?!=1||tx.execute(ROTATE,[g])?!=1{return Err(rusqlite::Error::InvalidQuery);}
+        tx.commit()?;Ok(true)
+    }
+}
+#[cfg(test)]
+#[test]
+fn rekey_excludes_compromised_worker()->Result<()> {
+    use crate::{WriterCompletion,WriterAuthority};
+    let dir=tempfile::tempdir().unwrap();let p=dir.path().join("queue");let id=[83;32];let old=[7;32];let worker=[8;32];let supervisor=[9;32];let next=[10;32];
+    let mut legacy=WriterCompletion::provision(&p,2,&id,&old)?;assert_eq!(legacy.enqueue(0,1)?,Some(1));drop(legacy);
+    drop(WriterAuthority::activate(&p,id,&old)?);let mut a=ScopedWriterAuthority::activate(&p,id,&old,&worker,&supervisor)?;
+    let tag=sign_worker_rekey(&supervisor,&id,1,&next);assert!(!a.rekey_worker(&worker,1,&next,&tag)?);assert!(!a.rekey_worker(&supervisor,1,&[11;32],&tag)?);
+    assert!(a.rekey_worker(&supervisor,1,&next,&tag)?);assert!(!a.rekey_worker(&supervisor,1,&next,&tag)?);
+    assert!(!a.apply(&worker,&sign_scoped_writer_grant(&worker,&id,2,WriterOp::Complete,1,1))?);
+    assert!(!a.apply(&next,&sign_scoped_writer_grant(&next,&id,1,WriterOp::Complete,1,1))?);
+    assert!(a.apply(&next,&sign_scoped_writer_grant(&next,&id,2,WriterOp::Complete,1,1))?);Ok(())
+}

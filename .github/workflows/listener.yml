@@ -186,6 +186,12 @@ jobs:
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-atomic-writer.txt").read_text().split() == ["unsat"]*9 + ["sat"]*4'
       - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_authority.py
       - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_scoped.py
+      - run: TMPDIR=/dev/shm python3 reference/listener/verify_worker_rekey.py
+      - name: Verify atomic worker rekey
+        run: |
+          z3 -smt2 conformance/formal/worker_rekey.smt2 > /tmp/atto-worker-rekey.txt
+          cat /tmp/atto-worker-rekey.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-worker-rekey.txt").read_text().split() == ["unsat"]*7 + ["sat"]*3'
       - name: Verify scoped writer authority
         run: |
           z3 -smt2 conformance/formal/writer_scoped.smt2 > /tmp/atto-writer-scoped.txt
