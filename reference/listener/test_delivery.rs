@@ -739,3 +739,29 @@ fn retirement_reclaims_both_sides_and_rejects_delayed_replay()->Result<()>{
     assert!(!b.install_fence(k,8,f,&p,&secret,&auth)?);
     Ok(())
 }
+
+#[test]
+fn retirement_releases_only_terminal_prefix_and_refunds_source_capacity()->Result<()> {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("prefix-capacity.db");
+    let secret=[7;32];
+    let mut a=Inbox::open_with_capacity(&path,None,2)?;
+    assert!(a.require_authenticated_receipts([83;32],[68;32],&secret)?);
+    assert!(a.enable_sequential_admission()?);
+    assert!(a.admit_sequenced(1,b"x",0)?);
+    assert!(a.admit_sequenced(2,b"y",0)?);
+    assert!(a.retire_prefix(2,&secret)?.is_none());
+    let key="seq:0000000000000000001";
+    let (epoch,_)=a.claim(key,0,10)?.unwrap();
+    assert!(a.complete(key,epoch,1)?);
+    assert!(a.retire_prefix(1,&[8;32])?.is_none());
+    assert!(a.retire_prefix(2,&secret)?.is_none());
+    let cert=a.retire_prefix(1,&secret)?.unwrap();
+    drop(a);
+    let mut a=Inbox::open_with_capacity(&path,None,2)?;
+    assert_eq!(a.retire_prefix(1,&secret)?,Some(cert));
+    assert!(!a.admit_sequenced(1,b"x",0)?);
+    assert!(a.admit_sequenced(3,b"z",0)?);
+    assert!(!a.admit_sequenced(4,b"w",0)?);
+    Ok(())
+}
