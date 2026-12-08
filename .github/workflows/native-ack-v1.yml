@@ -1,0 +1,21 @@
+name: Native authenticated ACK verification
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update && sudo apt-get install -y libssl-dev z3
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Isdk/cpp/include/atto sdk/cpp/tests/ack_envelope_test.cpp -lcrypto -o /tmp/ack
+          /tmp/ack
+          c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -no-pie -Isdk/cpp/include/atto sdk/cpp/tests/ack_envelope_test.cpp -lcrypto -o /tmp/ack-san
+          /tmp/ack-san
+          result=$(z3 -smt2 conformance/formal/ack_wire_decode.smt2)
+          printf '%s\n' "$result"
+          test "$result" = "$(printf 'unsat\n%.0s' 1 2 3; printf 'sat\n%.0s' 1 2)"

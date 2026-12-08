@@ -58,4 +58,9 @@ jobs:
           z3 -smt2 conformance/formal/live_gate.smt2 > /tmp/atto-live-gate.txt
           cat /tmp/atto-live-gate.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-live-gate.txt").read_text().split() == ["unsat"]*6 + ["sat"]*3'
+      - name: Verify external checkpoint anchor CAS contract
+        run: |
+          z3 -smt2 conformance/formal/anchor_cas.smt2 > /tmp/atto-anchor-cas.txt
+          cat /tmp/atto-anchor-cas.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-anchor-cas.txt").read_text().split() == ["unsat"]*7 + ["sat"]*3'
       - run: cargo test --manifest-path reference/listener/Cargo.toml
