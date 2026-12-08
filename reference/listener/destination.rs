@@ -20,6 +20,10 @@ impl Destination {
                 CREATE TABLE accepted(id TEXT NOT NULL,epoch INTEGER NOT NULL CHECK(epoch>0),fence INTEGER NOT NULL CHECK(fence>0),payload BLOB NOT NULL,PRIMARY KEY(id,epoch));")?;
             tx.execute("INSERT INTO destination_policy VALUES(1,?,?,?,?,?)",params![&source[..],&destination[..],&policy.commitment[..],max_rows,max_bytes])?;
         } else if tables!=2 {return Err(rusqlite::Error::InvalidQuery);}
+        // Offline migration: all old accepted rows were already committed effects.
+        // Never run old destination binaries after opening this schema.
+        let has_committed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('accepted') WHERE name='committed')",[],|r|r.get(0))?;
+        if !has_committed {tx.execute_batch("ALTER TABLE accepted ADD COLUMN committed INTEGER NOT NULL DEFAULT 1 CHECK(typeof(committed)='integer' AND committed IN (0,1));")?;}
         let (s,d,c,rows,bytes):(Vec<u8>,Vec<u8>,Vec<u8>,i64,i64)=tx.query_row("SELECT source,destination,commitment,max_rows,max_bytes FROM destination_policy WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
         if s.as_slice()!=&source[..] || d.as_slice()!=&destination[..] || c.as_slice()!=&policy.commitment[..] || rows!=max_rows || bytes!=max_bytes {return Err(rusqlite::Error::InvalidQuery);}
         let (used_rows,used_bytes)=Self::usage(&tx)?;
@@ -32,27 +36,41 @@ impl Destination {
         tx.query_row("SELECT count(*),coalesce(sum(length(CAST(id AS BLOB))+length(payload)+16),0) FROM accepted",[],|r|Ok((r.get(0)?,r.get(1)?)))
     }
 
+    /// Install an authenticated fence without committing the reference effect.
+    /// Its reservation consumes the same durable row/byte budget as acceptance.
+    pub fn install_fence(&mut self,key:&str,epoch:i64,fence:i64,payload:&[u8],secret:&[u8;32],authorization:&[u8;32])->Result<bool> {
+        self.apply(key,epoch,fence,payload,secret,authorization,false)
+    }
+
     /// Authenticate before touching dedup state. Identical retries at the same
     /// or newer fence return a fresh receipt without duplicating the row.
     /// Return only after commit, including the retry/fence advancement path.
     pub fn accept(&mut self,key:&str,epoch:i64,fence:i64,payload:&[u8],secret:&[u8;32],authorization:&[u8;32])->Result<Option<[u8;32]>> {
-        if epoch<=0 || fence<=0 || !self.policy.matches_key(secret) {return Ok(None);}
-        let Some(charge)=key.len().checked_add(payload.len()).and_then(|n|n.checked_add(16)).and_then(|n|i64::try_from(n).ok()) else {return Ok(None);};
-        if charge>self.max_bytes || !verify_delivery(secret,&self.policy.source,&self.policy.destination,key,epoch,fence,payload,authorization) {return Ok(None);}
+        if !self.apply(key,epoch,fence,payload,secret,authorization,true)? {return Ok(None);}
+        Ok(Some(sign_destination_receipt(secret,&self.policy.source,&self.policy.destination,key,epoch,fence,payload)))
+    }
+
+    fn apply(&mut self,key:&str,epoch:i64,fence:i64,payload:&[u8],secret:&[u8;32],authorization:&[u8;32],commit_effect:bool)->Result<bool> {
+        if epoch<=0 || fence<=0 || !self.policy.matches_key(secret) {return Ok(false);}
+        let Some(charge)=key.len().checked_add(payload.len()).and_then(|n|n.checked_add(16)).and_then(|n|i64::try_from(n).ok()) else {return Ok(false);};
+        if charge>self.max_bytes || !verify_delivery(secret,&self.policy.source,&self.policy.destination,key,epoch,fence,payload,authorization) {return Ok(false);}
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing:Option<(i64,bool)>=tx.query_row("SELECT fence,payload=? FROM accepted WHERE id=? AND epoch=?",params![payload,key,epoch],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         match existing {
             Some((old,same))=>{
-                if !same || fence<old {return Ok(None);}
+                if !same || fence<old {return Ok(false);}
                 if fence>old && tx.execute("UPDATE accepted SET fence=? WHERE id=? AND epoch=? AND fence<?",params![fence,key,epoch,fence])?!=1 {return Err(rusqlite::Error::InvalidQuery);}
             }
             None=>{
                 let (rows,bytes)=Self::usage(&tx)?;
-                if rows>=self.max_rows || bytes>self.max_bytes-charge {return Ok(None);}
-                tx.execute("INSERT INTO accepted(id,epoch,fence,payload) VALUES(?,?,?,?)",params![key,epoch,fence,payload])?;
+                if rows>=self.max_rows || bytes>self.max_bytes-charge {return Ok(false);}
+                tx.execute("INSERT INTO accepted(id,epoch,fence,payload,committed) VALUES(?,?,?,?,?)",params![key,epoch,fence,payload,commit_effect])?;
             }
         }
+        if commit_effect {
+            tx.execute("UPDATE accepted SET committed=1 WHERE id=? AND epoch=? AND fence=? AND committed=0",params![key,epoch,fence])?;
+        }
         tx.commit()?;
-        Ok(Some(sign_destination_receipt(secret,&self.policy.source,&self.policy.destination,key,epoch,fence,payload)))
+        Ok(true)
     }
 }

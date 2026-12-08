@@ -636,3 +636,37 @@ fn durable_destination_deduplicates_retries_after_source_expiry()->Result<()> {
     assert_eq!(db.query_row("SELECT count(*) FROM accepted",[],|r|r.get::<_,i64>(0))?,1);
     Ok(())
 }
+
+#[test]
+fn explicit_destination_fence_blocks_old_authorization_before_effect()->Result<()> {
+    use atto_listener_reference::Destination;
+    let dir=tempfile::tempdir().unwrap();
+    let source=[83;32];let dest=[68;32];let secret=[7;32];
+    let mut inbox=Inbox::open(dir.path().join("source"))?;
+    let dp=dir.path().join("destination");
+    let mut sink=Destination::open(&dp,source,dest,&secret,1,20)?;
+    assert!(inbox.require_authenticated_receipts(source,dest,&secret)?);
+    assert!(inbox.admit("q",b"x")?);
+    for now in 0..8 {assert!(inbox.claim("q",now,1)?.is_some());}
+    assert!(inbox.settle_exhausted("q",8)?);
+    let (_,f,_)=inbox.claim_dead_letter("q",8,5)?.unwrap();
+    let (payload,auth)=inbox.authorize_dead_letter("q",8,f,8,&secret)?.unwrap();
+    assert!(sink.install_fence("q",8,f,&payload,&secret,&auth)?);
+    let (_,fresh,_)=inbox.claim_dead_letter("q",13,5)?.unwrap();
+    let (p2,a2)=inbox.authorize_dead_letter("q",8,fresh,13,&secret)?.unwrap();
+    assert!(sink.install_fence("q",8,fresh,&p2,&secret,&a2)?);
+    drop(sink);
+    let db=rusqlite::Connection::open(&dp)?;
+    assert_eq!(db.query_row("SELECT committed FROM accepted",[],|r|r.get::<_,i64>(0))?,0);
+    drop(db);
+    let mut sink=Destination::open(&dp,source,dest,&secret,1,20)?;
+    assert!(sink.accept("q",8,f,&payload,&secret,&auth)?.is_none());
+    assert!(!sink.install_fence("q",8,f,&payload,&secret,&auth)?);
+    let tag=sink.accept("q",8,fresh,&p2,&secret,&a2)?.unwrap();
+    assert!(sink.install_fence("q",8,fresh,&p2,&secret,&a2)?);
+    assert_eq!(sink.accept("q",8,fresh,&p2,&secret,&a2)?,Some(tag));
+    assert!(inbox.confirm_authenticated_dead_letter("q",8,fresh,13,&secret,&tag)?);
+    let db=rusqlite::Connection::open(&dp)?;
+    assert_eq!(db.query_row("SELECT count(*) FROM accepted WHERE committed=1",[],|r|r.get::<_,i64>(0))?,1);
+    Ok(())
+}
