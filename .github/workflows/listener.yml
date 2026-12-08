@@ -137,6 +137,7 @@ jobs:
           cat /tmp/atto-writer-gate.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-writer-gate.txt").read_text().split() == ["unsat"]*7 + ["sat"]*2'
       - run: TMPDIR=/dev/shm python3 conformance/formal/anchor_v3.py
+      - run: TMPDIR=/dev/shm python3 conformance/formal/verify_v3_runtime.py
       - name: Verify V3 anchor schema and lock binding
         run: |
           z3 -smt2 conformance/formal/anchor_v3.smt2 > /tmp/atto-anchor-v3.txt
