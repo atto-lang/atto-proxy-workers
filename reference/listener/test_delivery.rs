@@ -196,3 +196,42 @@ fn byte_limit_serializes_concurrent_admission() -> Result<()> {
     assert_eq!(handles.into_iter().map(|h| h.join().unwrap() as usize).sum::<usize>(),1);
     Ok(())
 }
+
+#[test]
+fn usage_counter_migrates_and_detects_drift() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.db");
+    let mut a = Inbox::open_with_limits(&path, None, 2, 6)?;
+    assert!(a.admit("a", b"xx")?);
+    assert!(a.admit("a", b"xx")?);
+    assert!(!a.admit("a", b"yy")?);
+    assert!(!a.admit("b", b"yyy")?);
+    drop(a);
+    let db = rusqlite::Connection::open(&path)?;
+    let usage: (i64,i64) = db.query_row("SELECT rows_used,bytes_used FROM inbox_usage WHERE singleton=1", [], |r| Ok((r.get(0)?,r.get(1)?)))?;
+    assert_eq!(usage,(1,3));
+    db.execute_batch("DROP TABLE inbox_usage;")?;
+    drop(db);
+    let mut a = Inbox::open_with_limits(&path, None, 2, 6)?;
+    assert!(a.admit("b", b"yy")?);
+    assert!(!a.admit("c", b"")?);
+    drop(a);
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute("UPDATE inbox_usage SET bytes_used=5", [])?;
+    drop(db);
+    assert!(Inbox::open_with_limits(&path, None, 2, 6).is_err());
+    Ok(())
+}
+
+#[test]
+fn failed_insert_rolls_back_reserved_capacity() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rollback.db");
+    let mut a = Inbox::open_with_limits(&path, None, 1, 3)?;
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch("CREATE TRIGGER reject_insert BEFORE INSERT ON inbox WHEN NEW.id='x' BEGIN SELECT RAISE(ABORT,'injected'); END;")?;
+    assert!(a.admit("x", b"xx").is_err());
+    assert!(a.admit("y", b"yy")?);
+    assert!(!a.admit("z", b"")?);
+    Ok(())
+}
