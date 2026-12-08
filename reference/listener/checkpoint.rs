@@ -67,3 +67,14 @@ pub(crate) fn enforce_open_gate(tx:&rusqlite::Transaction<'_>,evidence:Option<bo
         _=>Err(rusqlite::Error::InvalidQuery)
     }
 }
+
+// A handle opened before activation is no longer authorized once the flag commits.
+// Call inside the same transaction (or read snapshot) as the operation.
+// Missing/invalid/reset gate fails closed; external anchor freshness is separate.
+pub(crate) fn guard_live_handle(tx:&rusqlite::Transaction<'_>,checked:bool)->rusqlite::Result<()> {
+    let required:i64=tx.query_row("SELECT g.required FROM checkpoint_open_gate AS g WHERE g.singleton=1",[],|r|r.get(0))?;
+    match (required,checked) {
+        (0,false)|(1,true)=>Ok(()),
+        _=>Err(rusqlite::Error::InvalidQuery)
+    }
+}
