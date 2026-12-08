@@ -2,7 +2,7 @@
 import itertools, os, sqlite3, tempfile, threading
 from pathlib import Path
 SCHEMA="CREATE TABLE IF NOT EXISTS checkpoint_open_gate(singleton INTEGER PRIMARY KEY CHECK(singleton=1), required INTEGER NOT NULL CHECK(typeof(required)='integer' AND required IN (0,1)));"
-READ="SELECT g.required FROM checkpoint_open_gate AS g WHERE g.singleton=1"
+READ="SELECT g.required FROM checkpoint_open_gate AS g WHERE g.singleton=1 AND typeof(g.singleton)='integer' AND typeof(g.required)='integer' AND g.required IN (0,1) AND (SELECT COUNT(*) FROM checkpoint_open_gate)=1"
 ACTIVATE="UPDATE checkpoint_open_gate SET required=1 WHERE singleton=1 AND required IN (0,1)"
 def init(db, state):
     db.execute(SCHEMA)
