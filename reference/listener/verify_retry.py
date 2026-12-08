@@ -75,4 +75,38 @@ def main():
         frontier=nxt
     assert all(controls.values()),controls
     print(f"{checks} transitions; {len(seen)} states; mutants {controls}")
-if __name__=="__main__":main()
+def crash_checks():
+    import os,tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        for journal,operation,commit in itertools.product(("DELETE","WAL"),("fail","confirm"),(False,True)):
+            path=str(Path(tmp)/f"{journal}-{operation}-{commit}.db")
+            db=sqlite3.connect(path,isolation_level=None)
+            db.execute("PRAGMA journal_mode="+journal)
+            db.executescript("CREATE TABLE inbox(id TEXT PRIMARY KEY,payload BLOB,epoch INTEGER,deadline INTEGER,next_eligible INTEGER,done INTEGER); INSERT INTO inbox VALUES('q',X'78',0,0,0,0); CREATE TABLE coordinator_clock(singleton INTEGER PRIMARY KEY,tick INTEGER); INSERT INTO coordinator_clock VALUES(1,0);")
+            initial=(8,10,0,0) if operation=="fail" else (8,0,5,2)
+            db.execute("UPDATE inbox SET epoch=?,deadline=?,next_eligible=?,done=?",initial)
+            db.close()
+            pid=os.fork()
+            if pid==0:
+                child=sqlite3.connect(path,isolation_level=None)
+                child.execute("PRAGMA synchronous=FULL")
+                child.execute("BEGIN IMMEDIATE")
+                if operation=="fail":
+                    assert child.execute(OBSERVE,(1,1)).rowcount==1
+                    assert child.execute(FAIL,(6,"q",8,1)).rowcount==1
+                else:
+                    assert child.execute(CONFIRM,("q",8)).rowcount==1
+                if commit: child.execute("COMMIT")
+                os._exit(73)
+            _,status=os.waitpid(pid,0)
+            assert os.waitstatus_to_exitcode(status)==73
+            db=sqlite3.connect(path)
+            expected=((8,0,6,2) if operation=="fail" else (8,0,5,3)) if commit else initial
+            assert db.execute("SELECT epoch,deadline,next_eligible,done FROM inbox").fetchone()==expected
+            assert db.execute("SELECT tick FROM coordinator_clock").fetchone()==(int(commit and operation=="fail"),)
+            assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
+            db.close()
+            print("PASS",journal,operation,commit)
+if __name__=="__main__":
+    main()
+    crash_checks()
