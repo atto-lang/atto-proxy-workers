@@ -82,4 +82,10 @@ jobs:
           z3 -smt2 conformance/formal/worker_slot.smt2 > /tmp/atto-worker-slot.txt
           cat /tmp/atto-worker-slot.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-worker-slot.txt").read_text().split() == ["unsat"]*8 + ["sat"]*4'
+      - run: python3 conformance/formal/composed_restore.py
+      - name: Verify composed restore and worker transaction invariants
+        run: |
+          z3 -smt2 conformance/formal/composed_restore.smt2 > /tmp/atto-composed-restore.txt
+          cat /tmp/atto-composed-restore.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-composed-restore.txt").read_text().split() == ["unsat"]*10 + ["sat"]*5'
       - run: cargo test --manifest-path reference/listener/Cargo.toml
