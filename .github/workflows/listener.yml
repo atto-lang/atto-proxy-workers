@@ -168,6 +168,11 @@ jobs:
       - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_completion.py
       - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_races.py
       - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_retirement.py
+      - name: Verify writer retirement invariants
+        run: |
+          z3 -smt2 conformance/formal/writer_retirement.smt2 > /tmp/atto-writer-retire.txt
+          cat /tmp/atto-writer-retire.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-writer-retire.txt").read_text().split() == ["unsat"]*8 + ["sat"]*4'
       - name: Verify atomic writer completion
         run: |
           z3 -smt2 conformance/formal/atomic_writer_completion.smt2 > /tmp/atto-atomic-writer.txt
