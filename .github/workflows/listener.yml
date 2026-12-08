@@ -20,4 +20,5 @@ jobs:
       - run: python3 reference/listener/verify_dlq_dispatch.py
       - run: python3 reference/listener/verify_shared_dispatch.py
       - run: python3 reference/listener/verify_scheduler.py
+      - run: python3 reference/listener/verify_subscription.py
       - run: cargo test --manifest-path reference/listener/Cargo.toml
