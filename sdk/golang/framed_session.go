@@ -22,6 +22,7 @@ type FramedSession struct {
 	conn           net.Conn
 	ledger         *Ledger
 	completed      map[Handle]uint64
+	auth           *ackAuth
 	busy           bool
 	reading        bool
 	closeOnce      sync.Once
@@ -44,6 +45,9 @@ func (s *FramedSession) Open(d Direction, id, window uint64) (Handle, bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.auth != nil {
+		return Handle{}, false
+	}
 	h, ok := s.ledger.Open(d, id, window)
 	if ok {
 		s.completed[h] = 0
@@ -57,6 +61,9 @@ func (s *FramedSession) Ack(h Handle, offset uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// A trusted receiver must retry any ACK arriving before Write returns.
+	if s.auth != nil {
+		return false
+	}
 	upper, ok := s.completed[h]
 	return ok && offset <= upper && s.ledger.Ack(h, offset)
 }
@@ -100,6 +107,14 @@ func (s *FramedSession) Retire(h Handle) bool {
 		return false
 	}
 	delete(s.completed, h)
+	if s.auth != nil {
+		for r, bound := range s.auth.routes {
+			if bound == h {
+				delete(s.auth.routes, r)
+				break
+			}
+		}
+	}
 	return true
 }
 

@@ -57,3 +57,68 @@ pub(crate) fn sign_delivery(secret:&[u8;32],source:&[u8;32],destination:&[u8;32]
 pub(crate) fn verify_delivery(secret:&[u8;32],source:&[u8;32],destination:&[u8;32],key:&str,epoch:i64,fence:i64,payload:&[u8],tag:&[u8;32])->bool {
     transcript(b"atto.listener.dlq.delivery.v1\0",secret,source,destination,key,epoch,fence,payload).verify_slice(tag).is_ok()
 }
+
+/// Version 2 authenticates the entire lease tuple. These helpers do not
+/// activate the protocol; source/destination migration must reject v1 first.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub struct LeaseTokenV2 { incarnation:i64, fence:i64 }
+impl LeaseTokenV2 {
+    pub fn new(incarnation:i64,fence:i64)->Option<Self>{
+        if incarnation<=0 || fence<=0 {None} else {Some(Self{incarnation,fence})}
+    }
+    pub fn incarnation(self)->i64 {self.incarnation}
+    pub fn fence(self)->i64 {self.fence}
+    /// Pure successor; caller must check expiry and commit atomically.
+    pub fn successor(self)->Option<Self>{
+        if let Some(f)=self.fence.checked_add(1) {Self::new(self.incarnation,f)}
+        else {Self::new(self.incarnation.checked_add(1)?,1)}
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ReceiptDomainV2 { Delivery, Receipt }
+impl ReceiptDomainV2 {
+    fn bytes(self)->&'static [u8] {
+        match self {Self::Delivery=>b"atto.listener.dlq.delivery.v2\0",Self::Receipt=>b"atto.listener.dlq.receipt.v2\0"}
+    }
+}
+fn transcript_v2(domain:ReceiptDomainV2,secret:&[u8;32],source:&[u8;32],destination:&[u8;32],key:&str,epoch:i64,token:LeaseTokenV2,payload:&[u8])->Option<Hmac<Sha256>> {
+    if epoch<=0 || source==destination || *source==[0;32] || *destination==[0;32] {return None;}
+    let length=u64::try_from(key.len()).ok()?;
+    let mut mac=Hmac::<Sha256>::new_from_slice(secret).ok()?;
+    mac.update(domain.bytes());mac.update(source);mac.update(destination);
+    mac.update(&length.to_be_bytes());mac.update(key.as_bytes());
+    mac.update(&epoch.to_be_bytes());mac.update(&token.incarnation.to_be_bytes());mac.update(&token.fence.to_be_bytes());
+    mac.update(&Sha256::digest(payload));
+    Some(mac)
+}
+pub fn sign_v2(domain:ReceiptDomainV2,secret:&[u8;32],source:&[u8;32],destination:&[u8;32],key:&str,epoch:i64,token:LeaseTokenV2,payload:&[u8])->Option<[u8;32]> {
+    Some(transcript_v2(domain,secret,source,destination,key,epoch,token,payload)?.finalize().into_bytes().into())
+}
+pub fn verify_v2(domain:ReceiptDomainV2,secret:&[u8;32],source:&[u8;32],destination:&[u8;32],key:&str,epoch:i64,token:LeaseTokenV2,payload:&[u8],tag:&[u8;32])->bool {
+    transcript_v2(domain,secret,source,destination,key,epoch,token,payload).is_some_and(|mac|mac.verify_slice(tag).is_ok())
+}
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+    fn hex(bytes:&[u8])->String {bytes.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("")}
+    #[test]
+    fn boundaries_and_independent_v2_vectors(){
+        let secret=std::array::from_fn(|i|i as u8);let source=[83;32];let dest=[68;32];
+        let a=LeaseTokenV2::new(1,1).unwrap();let b=LeaseTokenV2::new(2,1).unwrap();
+        let max=LeaseTokenV2::new(i64::MAX,i64::MAX).unwrap();
+        assert!(LeaseTokenV2::new(0,1).is_none());assert!(LeaseTokenV2::new(1,-1).is_none());
+        assert_eq!(LeaseTokenV2::new(1,i64::MAX).unwrap().successor(),Some(b));
+        assert!(max.successor().is_none());assert!(b>LeaseTokenV2::new(1,i64::MAX).unwrap());
+        let tag=sign_v2(ReceiptDomainV2::Delivery,&secret,&source,&dest,"q",8,a,b"x").unwrap();
+        assert_eq!(hex(&tag),"3d520c3ec12f147f7a33da902d16a6ca62c9a9a9852b2171e9a6d261150954c0");
+        assert_eq!(hex(&sign_v2(ReceiptDomainV2::Delivery,&secret,&source,&dest,"q",8,b,b"x").unwrap()),"3a8c56e8183645faa21cc5afb564b84c53a7c4f08dffa5f3ce0f6195f27d12f3");
+        assert_eq!(hex(&sign_v2(ReceiptDomainV2::Receipt,&secret,&source,&dest,"é\0😀",i64::MAX,max,&[0,255]).unwrap()),"79893385eab128e9fa873a5aa43f921f5fb6eb8dcb14b7375cdbcc50a51d43e3");
+        assert!(verify_v2(ReceiptDomainV2::Delivery,&secret,&source,&dest,"q",8,a,b"x",&tag));
+        assert!(!verify_v2(ReceiptDomainV2::Delivery,&secret,&source,&dest,"q",8,b,b"x",&tag));
+        assert!(!verify_v2(ReceiptDomainV2::Receipt,&secret,&source,&dest,"q",8,a,b"x",&tag));
+        let legacy=sign_delivery(&secret,&source,&dest,"q",8,1,b"x");
+        assert!(!verify_v2(ReceiptDomainV2::Delivery,&secret,&source,&dest,"q",8,a,b"x",&legacy));
+        assert!(sign_v2(ReceiptDomainV2::Delivery,&secret,&source,&source,"q",8,a,b"x").is_none());
+        assert!(sign_v2(ReceiptDomainV2::Delivery,&secret,&source,&dest,"q",0,a,b"x").is_none());
+    }
+}

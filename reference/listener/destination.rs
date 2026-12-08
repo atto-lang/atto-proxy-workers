@@ -28,6 +28,11 @@ impl Destination {
         if s.as_slice()!=&source[..] || d.as_slice()!=&destination[..] || c.as_slice()!=&policy.commitment[..] || rows!=max_rows || bytes!=max_bytes {return Err(rusqlite::Error::InvalidQuery);}
         let (used_rows,used_bytes)=Self::usage(&tx)?;
         if used_rows>max_rows || used_bytes>max_bytes {return Err(rusqlite::Error::InvalidQuery);}
+        let usage_exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='destination_usage')",[],|r|r.get(0))?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS destination_usage(singleton INTEGER PRIMARY KEY CHECK(singleton=1),rows_used INTEGER NOT NULL CHECK(typeof(rows_used)='integer' AND rows_used>=0),bytes_used INTEGER NOT NULL CHECK(typeof(bytes_used)='integer' AND bytes_used>=0));")?;
+        if !usage_exists {tx.execute("INSERT INTO destination_usage VALUES(1,?,?)",params![used_rows,used_bytes])?;}
+        let accounted:(i64,i64)=tx.query_row("SELECT rows_used,bytes_used FROM destination_usage WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        if accounted!=(used_rows,used_bytes) {return Err(rusqlite::Error::InvalidQuery);}
         tx.commit()?;
         Ok(Self{db,policy,max_rows,max_bytes})
     }
@@ -62,8 +67,8 @@ impl Destination {
                 if fence>old && tx.execute("UPDATE accepted SET fence=? WHERE id=? AND epoch=? AND fence<?",params![fence,key,epoch,fence])?!=1 {return Err(rusqlite::Error::InvalidQuery);}
             }
             None=>{
-                let (rows,bytes)=Self::usage(&tx)?;
-                if rows>=self.max_rows || bytes>self.max_bytes-charge {return Ok(false);}
+                // Reserve once for either install or commit. Roll back on failed insert.
+                if tx.execute("UPDATE destination_usage SET rows_used=rows_used+1,bytes_used=bytes_used+? WHERE singleton=1 AND rows_used>=0 AND rows_used<? AND bytes_used>=0 AND bytes_used<=?-?",params![charge,self.max_rows,self.max_bytes,charge])?!=1 {return Ok(false);}
                 tx.execute("INSERT INTO accepted(id,epoch,fence,payload,committed) VALUES(?,?,?,?,?)",params![key,epoch,fence,payload,commit_effect])?;
             }
         }

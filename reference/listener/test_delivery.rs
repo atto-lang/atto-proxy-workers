@@ -670,3 +670,38 @@ fn explicit_destination_fence_blocks_old_authorization_before_effect()->Result<(
     assert_eq!(db.query_row("SELECT count(*) FROM accepted WHERE committed=1",[],|r|r.get::<_,i64>(0))?,1);
     Ok(())
 }
+
+#[test]
+fn sequential_admission_is_contiguous_durable_and_exclusive()->Result<()> {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("seq.db");
+    let mut a=Inbox::open_with_capacity(&path,None,2)?;
+    assert!(!a.enable_sequential_admission()?);
+    assert!(a.require_authenticated_receipts([83;32],[68;32],&[7;32])?);
+    assert!(a.enable_sequential_admission()?);
+    assert!(!a.admit("seq:0000000000000000001",b"x")?);
+    assert!(!a.admit_sequenced(2,b"x",0)?);
+    assert!(a.admit_sequenced(1,b"x",1)?);
+    assert!(a.admit_sequenced(1,b"x",1)?);
+    assert!(!a.admit_sequenced(1,b"x",2)?);
+    assert!(!a.admit_sequenced(1,b"y",1)?);
+    drop(a);
+    let mut a=Inbox::open_with_capacity(&path,None,2)?;
+    assert!(a.enable_sequential_admission()?);
+    assert!(a.admit_sequenced(2,b"x",0)?);
+    assert!(!a.admit_sequenced(3,b"x",0)?);
+    assert!(!a.admit_sequenced(i64::MAX,b"x",0)?);
+    drop(a);
+    let db=rusqlite::Connection::open(&path)?;
+    assert_eq!(db.query_row("SELECT high FROM sequence_policy",[],|r|r.get::<_,i64>(0))?,2);
+    Ok(())
+}
+#[test]
+fn nonempty_legacy_inbox_cannot_enter_sequence_mode()->Result<()> {
+    let mut a=Inbox::open(":memory:")?;
+    assert!(a.require_authenticated_receipts([83;32],[68;32],&[7;32])?);
+    assert!(a.admit("legacy",b"x")?);
+    assert!(!a.enable_sequential_admission()?);
+    assert!(!a.admit_sequenced(1,b"x",0)?);
+    Ok(())
+}
