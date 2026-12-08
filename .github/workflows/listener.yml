@@ -34,4 +34,9 @@ jobs:
           z3 -smt2 conformance/formal/incarnation_rollover.smt2 > /tmp/atto-incarnation-proof.txt
           cat /tmp/atto-incarnation-proof.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-incarnation-proof.txt").read_text().split() == ["unsat"]*10 + ["sat"]*3'
+      - name: Verify fixed-width lease tuple encoding
+        run: |
+          z3 -smt2 conformance/formal/tuple_encoding.smt2 > /tmp/atto-tuple-proof.txt
+          cat /tmp/atto-tuple-proof.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-tuple-proof.txt").read_text().split() == ["unsat"]*5 + ["sat"]*2'
       - run: cargo test --manifest-path reference/listener/Cargo.toml
