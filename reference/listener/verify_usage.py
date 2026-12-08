@@ -62,5 +62,40 @@ def main():
                 checks+=1
             db.close()
     print(f"{checks} SQL/model transitions passed, including aborted reservations")
+def crash_checks():
+    import os
+    import tempfile
+    with tempfile.TemporaryDirectory() as directory:
+        for journal,stage in itertools.product(("DELETE","WAL"),("reserve","insert","commit")):
+            path=str(Path(directory)/f"{journal}-{stage}.db")
+            db=sqlite3.connect(path,isolation_level=None)
+            db.execute("PRAGMA journal_mode="+journal)
+            db.executescript("CREATE TABLE inbox(id TEXT PRIMARY KEY,payload BLOB NOT NULL); CREATE TABLE inbox_policy(singleton INTEGER PRIMARY KEY,max_rows INTEGER); CREATE TABLE inbox_byte_policy(singleton INTEGER PRIMARY KEY,max_bytes INTEGER);")
+            db.execute("INSERT INTO inbox_policy VALUES(1,1)")
+            db.execute("INSERT INTO inbox_byte_policy VALUES(1,3)")
+            db.executescript(SCHEMA)
+            db.execute("INSERT INTO inbox_usage VALUES(1,0,0)")
+            db.close()
+            pid=os.fork()
+            if pid==0:
+                child=sqlite3.connect(path,isolation_level=None)
+                child.execute("PRAGMA synchronous=FULL")
+                child.execute("BEGIN IMMEDIATE")
+                assert child.execute(RESERVE,(3,3)).rowcount==1
+                if stage!="reserve":
+                    child.execute(INSERT,("a",b"xx"))
+                if stage=="commit":
+                    child.execute("COMMIT")
+                os._exit(73)
+            _,status=os.waitpid(pid,0)
+            assert os.waitstatus_to_exitcode(status)==73
+            db=sqlite3.connect(path)
+            check(db,{"a":b"xx"} if stage=="commit" else {})
+            assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
+            db.close()
+            print(f"PASS abrupt process exit: {journal} {stage}")
+
 if __name__=="__main__":
     main()
+    crash_checks()
+
