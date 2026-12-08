@@ -1,0 +1,17 @@
+(set-logic QF_BV)
+; Fixed width big-endian encoding and decoding, independent of MAC security.
+(declare-const x (_ BitVec 64))
+(declare-const y (_ BitVec 64))
+(define-fun step ((v (_ BitVec 64)) (b (_ BitVec 8))) (_ BitVec 64)
+ (bvor (bvshl v (_ bv8 64)) ((_ zero_extend 56) b)))
+(define-fun decode ((a (_ BitVec 64))) (_ BitVec 64)
+ (step (step (step (step (step (step (step (step (_ bv0 64)
+ ((_ extract 63 56) a)) ((_ extract 55 48) a)) ((_ extract 47 40) a))
+ ((_ extract 39 32) a)) ((_ extract 31 24) a)) ((_ extract 23 16) a))
+ ((_ extract 15 8) a)) ((_ extract 7 0) a)))
+(push)(assert (distinct (decode x) x))(check-sat)(pop)
+(push)(assert (distinct x y))(assert (= (decode x) (decode y)))(check-sat)(pop)
+(push)(assert (bvult x y))(assert (not (bvult (decode x) (decode y))))(check-sat)(pop)
+; Negative controls: a discarded high bit and signed comparison.
+(push)(assert (distinct x y))(assert (= (bvand x #x7fffffffffffffff) (bvand y #x7fffffffffffffff)))(check-sat)(pop)
+(push)(assert (bvult x y))(assert (not (bvslt x y)))(check-sat)(pop)
