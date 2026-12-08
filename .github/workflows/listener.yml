@@ -150,4 +150,10 @@ jobs:
           z3 -smt2 conformance/formal/fifo_writer.smt2 > /tmp/atto-fifo-writer.txt
           cat /tmp/atto-fifo-writer.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-fifo-writer.txt").read_text().split() == ["unsat"]*9 + ["sat"]*4'
+      - run: TMPDIR=/dev/shm python3 conformance/formal/fifo_fence.py
+      - name: Verify FIFO lock composition
+        run: |
+          z3 -smt2 conformance/formal/fifo_fence.smt2 > /tmp/atto-fifo-fence.txt
+          cat /tmp/atto-fifo-fence.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-fifo-fence.txt").read_text().split() == ["unsat"]*8 + ["sat"]*3'
       - run: cargo test --manifest-path reference/listener/Cargo.toml
