@@ -106,4 +106,10 @@ jobs:
           z3 -smt2 conformance/formal/bootstrap_recovery.smt2 > /tmp/atto-bootstrap-recovery.txt
           cat /tmp/atto-bootstrap-recovery.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-bootstrap-recovery.txt").read_text().split() == ["unsat"]*8 + ["sat"]*4'
+      - run: TMPDIR=/dev/shm python3 conformance/formal/runtime_seal.py
+      - name: Verify sealed runtime admission
+        run: |
+          z3 -smt2 conformance/formal/runtime_seal.smt2 > /tmp/atto-runtime-seal.txt
+          cat /tmp/atto-runtime-seal.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-runtime-seal.txt").read_text().split() == ["unsat"]*6 + ["sat"]*5'
       - run: cargo test --manifest-path reference/listener/Cargo.toml
