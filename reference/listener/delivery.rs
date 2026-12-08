@@ -6,7 +6,7 @@ pub struct Inbox(Connection);
 
 impl Inbox {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_inner(path, None, 65_536)
+        Self::open_inner(path, None, 65_536, 67_108_864)
     }
 
     /// Offline migration only: caller must establish a trusted time floor
@@ -14,15 +14,21 @@ impl Inbox {
     /// Stop all old coordinators before migration. Do not derive it from a lease deadline.
     pub fn open_with_trusted_floor(path: impl AsRef<Path>, floor: i64) -> Result<Self> {
         if floor < 0 { return Err(rusqlite::Error::InvalidQuery); }
-        Self::open_inner(path, Some(floor), 65_536)
+        Self::open_inner(path, Some(floor), 65_536, 67_108_864)
     }
 
     /// Immutable persisted capacity includes completed tombstones.
     pub fn open_with_capacity(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64) -> Result<Self> {
-        Self::open_inner(path, floor, max_rows)
+        Self::open_inner(path, floor, max_rows, 67_108_864)
     }
 
-    fn open_inner(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64) -> Result<Self> {
+    /// Bound retained UTF-8 key bytes plus payload bytes, including tombstones.
+    pub fn open_with_limits(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64) -> Result<Self> {
+        Self::open_inner(path, floor, max_rows, max_bytes)
+    }
+
+    fn open_inner(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64) -> Result<Self> {
+        if max_bytes <= 0 { return Err(rusqlite::Error::InvalidQuery); }
         if max_rows <= 0 || floor.is_some_and(|v| v < 0) { return Err(rusqlite::Error::InvalidQuery); }
         let mut db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(5))?;
@@ -51,6 +57,13 @@ impl Inbox {
         let count: i64 = tx.query_row("SELECT count(*) FROM inbox", [], |r| r.get(0))?;
         if stored != max_rows || count > max_rows { return Err(rusqlite::Error::InvalidQuery); }
         tx.prepare("SELECT id,payload,epoch,done,deadline FROM inbox LIMIT 0")?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS inbox_byte_policy (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), max_bytes INTEGER NOT NULL CHECK(max_bytes>0)
+        );")?;
+        tx.execute("INSERT OR IGNORE INTO inbox_byte_policy VALUES (1,?)", [max_bytes])?;
+        let stored_bytes: i64 = tx.query_row("SELECT max_bytes FROM inbox_byte_policy WHERE singleton=1", [], |r| r.get(0))?;
+        let used: i64 = tx.query_row("SELECT coalesce(sum(length(CAST(id AS BLOB))+length(payload)),0) FROM inbox", [], |r| r.get(0))?;
+        if stored_bytes != max_bytes || used > max_bytes { return Err(rusqlite::Error::InvalidQuery); }
         tx.commit()?;
         Ok(Self(db))
     }
@@ -58,17 +71,23 @@ impl Inbox {
     /// True only after durable admission; false indicates identity collision or capacity exhaustion.
     pub fn admit(&mut self, key: &str, payload: &[u8]) -> Result<bool> {
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let existing: Option<Vec<u8>> = tx.query_row("SELECT payload FROM inbox WHERE id=?", [key], |r| r.get(0)).optional()?;
-        if let Some(stored) = existing {
+        let incoming = key.len().checked_add(payload.len()).and_then(|n| i64::try_from(n).ok());
+        let Some(incoming) = incoming else { return Ok(false); };
+        let limit: i64 = tx.query_row("SELECT max_bytes FROM inbox_byte_policy WHERE singleton=1", [], |r| r.get(0))?;
+        if incoming > limit { return Ok(false); }
+        let existing: Option<bool> = tx.query_row("SELECT payload=? FROM inbox WHERE id=?", params![payload,key], |r| r.get(0)).optional()?;
+        if let Some(same) = existing {
             tx.commit()?;
-            return Ok(stored == payload);
+            return Ok(same);
         }
+        let used: i64 = tx.query_row("SELECT coalesce(sum(length(CAST(id AS BLOB))+length(payload)),0) FROM inbox", [], |r| r.get(0))?;
+        if used > limit - incoming { return Ok(false); }
         let available: bool = tx.query_row("SELECT (SELECT count(*) FROM inbox) < max_rows FROM inbox_policy WHERE singleton=1", [], |r| r.get(0))?;
         if !available { return Ok(false); }
         tx.execute("INSERT OR IGNORE INTO inbox(id,payload) VALUES (?,?)", params![key,payload])?;
-        let stored: Vec<u8> = tx.query_row("SELECT payload FROM inbox WHERE id=?", [key], |r| r.get(0))?;
+        let same: bool = tx.query_row("SELECT payload=? FROM inbox WHERE id=?", params![payload,key], |r| r.get(0))?;
         tx.commit()?;
-        Ok(stored == payload)
+        Ok(same)
     }
 
     // Serialize clock observations with lease changes, including across reopen.

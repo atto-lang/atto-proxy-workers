@@ -1,0 +1,3 @@
+# Logical byte capacity
+
+Persist an immutable key UTF-8 + payload byte limit (default 64 MiB). The immediate admission transaction checks both row and byte budgets; duplicate same-payload requests consume no additional capacity. Tombstones retain charges. Subtraction avoids addition overflow, and SQLite aggregate overflow fails closed. Existing over-budget stores refuse to open. Older writers must be quiesced. This is a logical retained-byte bound, not a physical DB/WAL/RSS bound. Aggregate scans are O(n); a checked transactional counter is a later performance improvement. Hosted Rust tests pending.
