@@ -169,6 +169,11 @@ jobs:
       - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_races.py
       - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_retirement.py
       - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_auth.py
+      - name: Verify authenticated writer migration invariants
+        run: |
+          z3 -smt2 conformance/formal/writer_auth.smt2 > /tmp/atto-writer-auth.txt
+          cat /tmp/atto-writer-auth.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-writer-auth.txt").read_text().split() == ["unsat"]*8 + ["sat"]*4'
       - name: Verify writer retirement invariants
         run: |
           z3 -smt2 conformance/formal/writer_retirement.smt2 > /tmp/atto-writer-retire.txt
