@@ -122,3 +122,63 @@ mod v2_tests {
         assert!(sign_v2(ReceiptDomainV2::Delivery,&secret,&source,&dest,"q",0,a,b"x").is_none());
     }
 }
+
+fn retirement_mac(secret:&[u8;32],source:&[u8;32],destination:&[u8;32],through:i64)->Hmac<Sha256>{
+    let mut mac=Hmac::<Sha256>::new_from_slice(secret).expect("fixed key");
+    mac.update(b"atto.listener.dlq.retire.v1\0");mac.update(source);mac.update(destination);mac.update(&through.to_be_bytes());mac
+}
+pub(crate) fn sign_retirement(secret:&[u8;32],source:&[u8;32],destination:&[u8;32],through:i64)->[u8;32]{
+    retirement_mac(secret,source,destination,through).finalize().into_bytes().into()
+}
+pub(crate) fn verify_retirement(secret:&[u8;32],source:&[u8;32],destination:&[u8;32],through:i64,tag:&[u8;32])->bool{
+    through>0&&retirement_mac(secret,source,destination,through).verify_slice(tag).is_ok()
+}
+
+#[cfg(test)]
+mod retirement_vectors {
+    use super::*;
+    #[test]
+    fn independent_grant_vectors(){
+        let secret=std::array::from_fn(|i|i as u8);
+        let src=[83u8;32];let dst=[68u8;32];
+        let vectors=[(1,"eff03403d46f0473f8965085e65301e01e8405c7dd57c6f1e50a33af2a49569e"),(2,"007fdebcd04a33e2093f6b6ef4b4761d44981c8b84480c52d42dd63527e4aa13"),(i64::MAX,"003e8623a96121219b53f09c82b9262abac066719b8adcb6d92eccb2c6cde272")];
+        for (floor,want) in vectors {
+            let tag=sign_retirement(&secret,&src,&dst,floor);
+            let hex=tag.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+            assert_eq!(hex,want);
+            assert!(verify_retirement(&secret,&src,&dst,floor,&tag));
+            assert!(!verify_retirement(&secret,&[88;32],&dst,floor,&tag));
+            assert!(!verify_retirement(&secret,&src,&[88;32],floor,&tag));
+            assert!(!verify_retirement(&secret,&src,&dst,floor-1,&tag));
+        }
+    }
+}
+
+fn retirement_ack_mac(secret:&[u8;32],source:&[u8;32],destination:&[u8;32],through:i64)->Hmac<Sha256>{
+    let mut mac=Hmac::<Sha256>::new_from_slice(secret).expect("fixed key");
+    mac.update(b"atto.listener.dlq.retire.ack.v1\0");mac.update(source);mac.update(destination);mac.update(&through.to_be_bytes());mac
+}
+pub(crate) fn sign_retirement_ack(secret:&[u8;32],source:&[u8;32],destination:&[u8;32],through:i64)->[u8;32]{
+    retirement_ack_mac(secret,source,destination,through).finalize().into_bytes().into()
+}
+pub(crate) fn verify_retirement_ack(secret:&[u8;32],source:&[u8;32],destination:&[u8;32],through:i64,tag:&[u8;32])->bool{
+    through>0&&retirement_ack_mac(secret,source,destination,through).verify_slice(tag).is_ok()
+}
+
+#[cfg(test)]
+mod retirement_ack_vectors {
+    use super::*;
+    #[test]
+    fn independent_ack_vectors(){
+        let secret=std::array::from_fn(|i|i as u8);
+        let src=[83u8;32];let dst=[68u8;32];
+        for (floor,want) in [(1,"02960f2b15aa48aea52c40452c7760f276dc4a53e66eaa4cf53ca790e496a2a3"),(2,"a52eb70b84d39d2599a524660a32e5d6876a4e0410401bf26e2c8fbdf4a335aa"),(i64::MAX,"5e582607f09d3fb7067dc95d47a27a18e769416356d2931e0f38b121a60db3ec")]{
+            let tag=sign_retirement_ack(&secret,&src,&dst,floor);
+            assert_eq!(tag.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""),want);
+            assert!(verify_retirement_ack(&secret,&src,&dst,floor,&tag));
+            assert!(!verify_retirement_ack(&secret,&dst,&src,floor,&tag));
+            assert!(!verify_retirement_ack(&secret,&src,&dst,floor-1,&tag));
+            assert!(!verify_retirement(&secret,&src,&dst,floor,&tag));
+        }
+    }
+}
