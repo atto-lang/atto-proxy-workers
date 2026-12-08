@@ -22,4 +22,5 @@ jobs:
       - run: python3 reference/listener/verify_scheduler.py
       - run: python3 reference/listener/verify_subscription.py
       - run: python3 reference/listener/verify_shared_subscription.py
+      - run: python3 reference/listener/verify_destination.py
       - run: cargo test --manifest-path reference/listener/Cargo.toml
