@@ -132,9 +132,23 @@ impl Inbox {
 
     /// now is trusted coordinator time in milliseconds; regressing observations fail closed.
     pub fn claim(&mut self, key: &str, now: i64, ttl: i64) -> Result<Option<(i64, Vec<u8>)>> {
+        self.claim_inner(key, now, ttl, false)
+    }
+
+    /// Recovery-aware dispatch. An expired lease must first be settled by the
+    /// bounded sweep; do not mix with legacy immediate-reclaim claim() callers.
+    pub fn claim_recovered(&mut self, key: &str, now: i64, ttl: i64) -> Result<Option<(i64, Vec<u8>)>> {
+        self.claim_inner(key, now, ttl, true)
+    }
+
+    fn claim_inner(&mut self, key: &str, now: i64, ttl: i64, require_recovery: bool) -> Result<Option<(i64, Vec<u8>)>> {
         let Some(deadline) = now.checked_add(ttl).filter(|_| now >= 0 && ttl > 0) else { return Ok(None); };
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !Self::observe(&tx, now)? { return Ok(None); }
+        if require_recovery && tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE id=? AND done=0 AND deadline>0)", [key], |r| r.get::<_,bool>(0))? {
+            tx.commit()?;
+            return Ok(None);
+        }
         let max_active: i64 = tx.query_row("SELECT max_active FROM dispatch_policy WHERE singleton=1", [], |r| r.get(0))?;
         if Self::active_count(&tx, now)? >= max_active {
             // Valid time observations persist even when capacity rejects admission.
@@ -176,6 +190,19 @@ impl Inbox {
         let n = tx.execute("UPDATE inbox SET deadline=0,next_eligible=?,done=CASE WHEN epoch>=8 THEN 2 ELSE 0 END WHERE id=? AND epoch=? AND done=0 AND deadline>?", params![next,key,epoch,now])?;
         tx.commit()?;
         Ok(n == 1)
+    }
+
+    /// Settle at most 256 expired leases per transaction, oldest deadline first.
+    /// Nonterminal retry delay is 1, 2, 4, 8, 16, 32 or 64 seconds from expiry.
+    /// Saturate signed i64 arithmetic instead of overflowing. Terminal attempts
+    /// become pending DLQ intents. Returns None for invalid/regressing inputs.
+    pub fn recover_expired_batch(&mut self, now: i64, limit: i64) -> Result<Option<usize>> {
+        if now < 0 || !(1..=256).contains(&limit) { return Ok(None); }
+        let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !Self::observe(&tx, now)? { return Ok(None); }
+        let n = tx.execute("UPDATE inbox SET next_eligible=CASE WHEN epoch>=8 THEN 0 WHEN deadline>9223372036854775807-(1000 << (epoch-1)) THEN 9223372036854775807 ELSE deadline+(1000 << (epoch-1)) END, done=CASE WHEN epoch>=8 THEN 2 ELSE 0 END, deadline=0 WHERE id IN (SELECT id FROM inbox WHERE done=0 AND epoch>0 AND deadline>0 AND deadline<=? ORDER BY deadline,id LIMIT ?)", params![now,limit])?;
+        tx.commit()?;
+        Ok(Some(n))
     }
 
     /// Settle exhausted leases after expiration; a coordinator must sweep these.
