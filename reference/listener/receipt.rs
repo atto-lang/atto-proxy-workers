@@ -122,3 +122,12 @@ mod v2_tests {
         assert!(sign_v2(ReceiptDomainV2::Delivery,&secret,&source,&dest,"q",0,a,b"x").is_none());
     }
 }
+
+/** Source retirement certificate. Independent HMAC domain; source/destination
+ * IDs must be unique per non-reusable stream incarnation. */
+pub(crate) fn sign_retirement(secret:&[u8;32],source:&[u8;32],destination:&[u8;32],prefix:i64)->[u8;32] {
+    let mut mac=Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts fixed-size key");
+    mac.update(b"atto.listener.retirement.v1\0");
+    mac.update(source);mac.update(destination);mac.update(&prefix.to_be_bytes());
+    mac.finalize().into_bytes().into()
+}
