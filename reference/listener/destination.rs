@@ -33,8 +33,48 @@ impl Destination {
         if !usage_exists {tx.execute("INSERT INTO destination_usage VALUES(1,?,?)",params![used_rows,used_bytes])?;}
         let accounted:(i64,i64)=tx.query_row("SELECT rows_used,bytes_used FROM destination_usage WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         if accounted!=(used_rows,used_bytes) {return Err(rusqlite::Error::InvalidQuery);}
+        let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='destination_retirement')",[],|r|r.get(0))?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS destination_retirement(singleton INTEGER PRIMARY KEY CHECK(singleton=1),enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),floor INTEGER NOT NULL CHECK(typeof(floor)='integer' AND floor>=0),CHECK(enabled=1 OR floor=0));")?;
+        if !exists {tx.execute("INSERT INTO destination_retirement VALUES(1,0,0)",[])?;}
+        let (enabled,floor)=Self::retirement_state(&tx)?;
+        if enabled {
+            let bad:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM accepted WHERE id!=printf('seq:%019lld',CAST(substr(id,5) AS INTEGER)) OR id<=?) OR EXISTS(SELECT id FROM accepted GROUP BY id HAVING count(*)>1)",[format!("seq:{floor:019}")],|r|r.get(0))?;
+            if bad {return Err(rusqlite::Error::InvalidQuery);}
+        }
         tx.commit()?;
         Ok(Self{db,policy,max_rows,max_bytes})
+    }
+
+    fn retirement_state(tx:&rusqlite::Transaction<'_>)->Result<(bool,i64)>{
+        let (en,floor):(i64,i64)=tx.query_row("SELECT enabled,floor FROM destination_retirement WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        if !(0..=1).contains(&en)||floor<0||(en==0&&floor!=0){return Err(rusqlite::Error::InvalidQuery);}
+        Ok((en==1,floor))
+    }
+
+    /// Offline setup, on an empty sink for a fresh source identity. No disable.
+    pub fn enable_sequential_retirement(&mut self)->Result<bool>{
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if Self::retirement_state(&tx)?.0 {tx.commit()?;return Ok(true);}
+        let ok=tx.execute("UPDATE destination_retirement SET enabled=1 WHERE singleton=1 AND enabled=0 AND floor=0 AND NOT EXISTS(SELECT 1 FROM accepted)",[])?==1;
+        tx.commit()?;Ok(ok)
+    }
+
+    /// Deletes retained reference effects only after an authenticated source
+    /// grant. The operator must have authorized payload retention deletion.
+    pub fn apply_retirement(&mut self,through:i64,secret:&[u8;32],tag:&[u8;32])->Result<bool>{
+        if !self.policy.matches_key(secret)||!crate::receipt::verify_retirement(secret,&self.policy.source,&self.policy.destination,through,tag){return Ok(false);}
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (enabled,floor)=Self::retirement_state(&tx)?;
+        if !enabled||through<floor{return Ok(false);}
+        if through>floor{
+            let end=format!("seq:{through:019}");
+            let (rows,bytes,pending):(i64,i64,i64)=tx.query_row("SELECT count(*),coalesce(sum(length(CAST(id AS BLOB))+length(payload)+16),0),coalesce(sum(CASE WHEN committed=1 THEN 0 ELSE 1 END),0) FROM accepted WHERE id<=?",[&end],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            if pending!=0 {return Ok(false);}
+            if tx.execute("UPDATE destination_usage SET rows_used=rows_used-?,bytes_used=bytes_used-? WHERE singleton=1 AND rows_used>=? AND bytes_used>=?",params![rows,bytes,rows,bytes])?!=1{return Err(rusqlite::Error::InvalidQuery);}
+            if tx.execute("DELETE FROM accepted WHERE id<=? AND committed=1",[&end])?!=usize::try_from(rows).map_err(|_|rusqlite::Error::InvalidQuery)? {return Err(rusqlite::Error::InvalidQuery);}
+            if tx.execute("UPDATE destination_retirement SET floor=? WHERE singleton=1 AND enabled=1 AND floor=?",params![through,floor])?!=1{return Err(rusqlite::Error::InvalidQuery);}
+        }
+        tx.commit()?;Ok(true)
     }
 
     fn usage(tx:&rusqlite::Transaction<'_>)->Result<(i64,i64)> {
@@ -60,6 +100,13 @@ impl Destination {
         let Some(charge)=key.len().checked_add(payload.len()).and_then(|n|n.checked_add(16)).and_then(|n|i64::try_from(n).ok()) else {return Ok(false);};
         if charge>self.max_bytes || !verify_delivery(secret,&self.policy.source,&self.policy.destination,key,epoch,fence,payload,authorization) {return Ok(false);}
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (enabled,floor)=Self::retirement_state(&tx)?;
+        if enabled {
+            let seq=key.strip_prefix("seq:").and_then(|s|s.parse::<i64>().ok());
+            if !seq.is_some_and(|n|n>floor&&key==format!("seq:{n:019}")){return Ok(false);}
+            let collision:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM accepted WHERE id=? AND epoch!=?)",params![key,epoch],|r|r.get(0))?;
+            if collision{return Ok(false);}
+        }
         let existing:Option<(i64,bool)>=tx.query_row("SELECT fence,payload=? FROM accepted WHERE id=? AND epoch=?",params![payload,key,epoch],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         match existing {
             Some((old,same))=>{
