@@ -69,4 +69,9 @@ jobs:
           z3 -smt2 conformance/formal/restore_lock.smt2 > /tmp/atto-restore-lock.txt
           cat /tmp/atto-restore-lock.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-restore-lock.txt").read_text().split() == ["unsat"]*8 + ["sat"]*4'
+      - name: Verify restore owner recovery
+        run: |
+          z3 -smt2 conformance/formal/restore_owner_recovery.smt2 > /tmp/atto-restore-owner.txt
+          cat /tmp/atto-restore-owner.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-restore-owner.txt").read_text().split() == ["unsat"]*7 + ["sat"]*4'
       - run: cargo test --manifest-path reference/listener/Cargo.toml
