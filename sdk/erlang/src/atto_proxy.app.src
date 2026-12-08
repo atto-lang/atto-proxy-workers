@@ -1,0 +1,1 @@
+{application, atto_proxy, [{description,"Atto proxy framing"},{vsn,"0.1.0"},{modules,[]},{applications,[kernel,stdlib]}]}.

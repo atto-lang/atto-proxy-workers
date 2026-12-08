@@ -1,0 +1,1 @@
+{"valid":[{"payload_hex":"7b7d","frame_hex":"000000027b7d"}],"invalid_headers":["00000000","00100001","ffffffff"],"truncated":["0000","000000027b"]}

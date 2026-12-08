@@ -1,0 +1,5 @@
+use atto_proxy::host::*;
+fn m(r:u64)->Message{Message{request:Some(r),bytes:vec![1]}}
+#[test] fn saturation_and_retry(){for cap in 1..=16 {let mut h=Host::new(2,cap,cap+1);let a=h.spawn().unwrap();let b=h.spawn().unwrap();for r in 1..=cap as u64{h.send(a,m(r)).unwrap();}let r=cap as u64+1;assert_eq!(h.send(a,m(r)),Err(Error::Full));assert_eq!(h.counts(),(2,cap));h.send(b,m(r)).unwrap();assert_eq!(h.complete(a,r),Err(Error::Missing));assert_eq!(h.receive(b).unwrap(),Some(m(r)));h.complete(b,r).unwrap();h.stop(a).unwrap();assert_eq!(h.counts(),(1,0));assert_eq!(h.send(b,m(r)),Err(Error::Duplicate));}}
+#[test] fn pending_limit_atomic(){let mut h=Host::new(2,2,1);let a=h.spawn().unwrap();let b=h.spawn().unwrap();h.send(a,m(1)).unwrap();assert_eq!(h.send(b,m(2)),Err(Error::Limit));assert_eq!(h.receive(b).unwrap(),None);h.cancel(a,1).unwrap();h.send(b,m(2)).unwrap();assert_eq!(h.receive(b).unwrap(),Some(m(2)));h.complete(b,2).unwrap();}
+#[test] fn oversized_atomic(){let mut h=Host::new(1,1,1);let a=h.spawn().unwrap();assert_eq!(h.send(a,Message{request:Some(1),bytes:vec![0;atto_proxy::MAX+1]}),Err(Error::Limit));assert_eq!(h.counts(),(1,0));h.send(a,m(1)).unwrap();}
