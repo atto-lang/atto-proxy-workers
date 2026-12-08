@@ -164,3 +164,21 @@ pub(crate) fn sign_retirement_ack(secret:&[u8;32],source:&[u8;32],destination:&[
 pub(crate) fn verify_retirement_ack(secret:&[u8;32],source:&[u8;32],destination:&[u8;32],through:i64,tag:&[u8;32])->bool{
     through>0&&retirement_ack_mac(secret,source,destination,through).verify_slice(tag).is_ok()
 }
+
+#[cfg(test)]
+mod retirement_ack_vectors {
+    use super::*;
+    #[test]
+    fn independent_ack_vectors(){
+        let secret=std::array::from_fn(|i|i as u8);
+        let src=[83u8;32];let dst=[68u8;32];
+        for (floor,want) in [(1,"02960f2b15aa48aea52c40452c7760f276dc4a53e66eaa4cf53ca790e496a2a3"),(2,"a52eb70b84d39d2599a524660a32e5d6876a4e0410401bf26e2c8fbdf4a335aa"),(i64::MAX,"5e582607f09d3fb7067dc95d47a27a18e769416356d2931e0f38b121a60db3ec")]{
+            let tag=sign_retirement_ack(&secret,&src,&dst,floor);
+            assert_eq!(tag.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""),want);
+            assert!(verify_retirement_ack(&secret,&src,&dst,floor,&tag));
+            assert!(!verify_retirement_ack(&secret,&dst,&src,floor,&tag));
+            assert!(!verify_retirement_ack(&secret,&src,&dst,floor-1,&tag));
+            assert!(!verify_retirement(&secret,&src,&dst,floor,&tag));
+        }
+    }
+}
