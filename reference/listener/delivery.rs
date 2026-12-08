@@ -2,7 +2,7 @@ use rusqlite::{params, Connection, OptionalExtension, Result};
 use std::path::Path;
 use std::time::Duration;
 
-pub struct Inbox(Connection);
+pub struct Inbox(Connection,bool);
 
 mod receipt;
 mod checkpoint;
@@ -230,7 +230,7 @@ impl Inbox {
         };
         checkpoint::enforce_open_gate(&tx,evidence)?;
         tx.commit()?;
-        Ok(Self(db))
+        Ok(Self(db,evidence.is_some()))
     }
 
     /// True only after durable admission; false indicates identity collision or capacity exhaustion.
@@ -262,6 +262,7 @@ impl Inbox {
     pub fn acknowledge_retirement(&mut self,through:i64,secret:&[u8;32],tag:&[u8;32])->Result<bool>{
         if through<=0 {return Ok(false);}
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         let Some(policy)=Self::receipt_policy(&tx)? else {return Ok(false);};
         if !Self::sequence_state(&tx)?.0 || !policy.matches_key(secret) || !receipt::verify_retirement_ack(secret,&policy.source,&policy.destination,through,tag){return Ok(false);}
         let old=Self::acknowledged(&tx)?;
@@ -281,6 +282,7 @@ impl Inbox {
     /// The operator must persist the latest checkpoint outside the backup domain.
     pub fn source_checkpoint(&mut self,secret:&[u8;32])->Result<Option<SourceCheckpoint>>{
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         let Some(policy)=Self::receipt_policy(&tx)? else{return Ok(None);};
         if !policy.matches_key(secret){return Ok(None);}
         let Some(values)=Self::checkpoint_state(&tx)? else{return Ok(None);};
@@ -292,6 +294,7 @@ impl Inbox {
     /// retained latest checkpoint before enabling any dispatch or admission.
     pub fn validate_source_checkpoint(&mut self,secret:&[u8;32],minimum:&SourceCheckpoint)->Result<bool>{
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         let Some(policy)=Self::receipt_policy(&tx)? else{return Ok(false);};
         let Some(current)=Self::checkpoint_state(&tx)? else{return Ok(false);};
         let ok=minimum.accepts(&policy,secret,current);
@@ -301,6 +304,7 @@ impl Inbox {
     /// (admitted, source retired, destination acknowledged).
     pub fn retirement_progress(&mut self)->Result<Option<(i64,i64,i64)>>{
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         let (enabled,high)=Self::sequence_state(&tx)?;
         if !enabled{return Ok(None);}
         let result=(high,Self::retired(&tx)?,Self::acknowledged(&tx)?);
@@ -315,6 +319,7 @@ impl Inbox {
     pub fn retire_prefix(&mut self,through:i64,secret:&[u8;32])->Result<Option<[u8;32]>>{
         if through<=0 {return Ok(None);}
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         let (enabled,high)=Self::sequence_state(&tx)?;
         let Some(policy)=Self::receipt_policy(&tx)? else {return Ok(None);};
         if !enabled || !policy.matches_key(secret) {return Ok(None);}
@@ -342,6 +347,7 @@ impl Inbox {
     /// Source adapter must provide a stable contiguous sequence on retries.
     pub fn enable_sequential_admission(&mut self)->Result<bool> {
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         if Self::receipt_policy(&tx)?.is_none() {return Ok(false);}
         if Self::sequence_state(&tx)?.0 {tx.commit()?;return Ok(true);}
         let ok=tx.execute("UPDATE sequence_policy SET enabled=1 WHERE singleton=1 AND enabled=0 AND high=0 AND NOT EXISTS(SELECT 1 FROM inbox)",[])?==1;
@@ -365,6 +371,7 @@ impl Inbox {
     fn admit_inner(&mut self,key:&str,payload:&[u8],subscription:i64,sequence:Option<i64>)->Result<bool>{
         if subscription<0 {return Ok(false);}
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         let (enabled,high)=Self::sequence_state(&tx)?;
         if enabled!=sequence.is_some() {return Ok(false);}
         if sequence.is_some_and(|n|n<=0) {return Ok(false);}
@@ -412,6 +419,7 @@ impl Inbox {
     pub fn claim_scheduled(&mut self,now:i64,ttl:i64)->Result<Option<ScheduledClaim>> {
         let Some(deadline)=now.checked_add(ttl).filter(|_|now>=0&&ttl>0) else {return Ok(None);};
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         if !Self::observe(&tx,now)? {return Ok(None);}
         let chosen=match Self::reservation(&tx)? {
             Some(pair)=>Some(pair),
@@ -457,6 +465,7 @@ impl Inbox {
     fn claim_inner(&mut self, key: &str, now: i64, ttl: i64, require_recovery: bool) -> Result<Option<(i64, Vec<u8>)>> {
         let Some(deadline) = now.checked_add(ttl).filter(|_| now >= 0 && ttl > 0) else { return Ok(None); };
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         if !Self::observe(&tx, now)? { return Ok(None); }
         if Self::reservation(&tx)?.is_some() {tx.commit()?;return Ok(None);}
         if require_recovery && tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE id=? AND done=0 AND deadline>0)", [key], |r| r.get::<_,bool>(0))? {
@@ -478,6 +487,7 @@ impl Inbox {
         if epoch <= 0 { return Ok(false); }
         let Some(deadline) = now.checked_add(ttl).filter(|_| now >= 0 && ttl > 0) else { return Ok(false); };
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         if !Self::observe(&tx, now)? { return Ok(false); }
         if Self::reservation(&tx)?.is_some() {tx.commit()?;return Ok(false);}
         let n = tx.execute("UPDATE inbox SET deadline=? WHERE id=? AND epoch=? AND done=0 AND deadline>? AND deadline<?", params![deadline,key,epoch,now,deadline])?;
@@ -488,6 +498,7 @@ impl Inbox {
     pub fn complete(&mut self, key: &str, epoch: i64, now: i64) -> Result<bool> {
         if epoch <= 0 || now < 0 { return Ok(false); }
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         if !Self::observe(&tx, now)? { return Ok(false); }
         let n = tx.execute("UPDATE inbox SET done=1 WHERE id=? AND epoch=? AND done=0 AND deadline>?", params![key,epoch,now])?;
         tx.commit()?;
@@ -500,6 +511,7 @@ impl Inbox {
         if epoch <= 0 { return Ok(false); }
         let Some(next) = now.checked_add(delay).filter(|_| now >= 0 && delay > 0) else { return Ok(false); };
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         if !Self::observe(&tx, now)? { return Ok(false); }
         let n = tx.execute("UPDATE inbox SET deadline=0,next_eligible=?,done=CASE WHEN epoch>=8 THEN 2 ELSE 0 END WHERE id=? AND epoch=? AND done=0 AND deadline>?", params![next,key,epoch,now])?;
         tx.commit()?;
@@ -513,6 +525,7 @@ impl Inbox {
     pub fn recover_expired_batch(&mut self, now: i64, limit: i64) -> Result<Option<usize>> {
         if now < 0 || !(1..=256).contains(&limit) { return Ok(None); }
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         if !Self::observe(&tx, now)? { return Ok(None); }
         let n = tx.execute("UPDATE inbox SET next_eligible=CASE WHEN epoch>=8 THEN 0 WHEN deadline>9223372036854775807-(1000 << (epoch-1)) THEN 9223372036854775807 ELSE deadline+(1000 << (epoch-1)) END, done=CASE WHEN epoch>=8 THEN 2 ELSE 0 END, deadline=0 WHERE id IN (SELECT id FROM inbox WHERE done=0 AND epoch>0 AND deadline>0 AND deadline<=? ORDER BY deadline,id LIMIT ?)", params![now,limit])?;
         tx.commit()?;
@@ -524,6 +537,7 @@ impl Inbox {
     pub fn settle_exhausted(&mut self, key: &str, now: i64) -> Result<bool> {
         if now < 0 { return Ok(false); }
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         if !Self::observe(&tx, now)? { return Ok(false); }
         let n = tx.execute("UPDATE inbox SET done=2,deadline=0 WHERE id=? AND done=0 AND epoch>=8 AND deadline<=?", params![key,now])?;
         tx.commit()?;
@@ -533,7 +547,12 @@ impl Inbox {
     /// A pending dead-letter row is itself the durable outbox; no copied payload.
     /// Concurrent readers may send duplicates: destination must deduplicate.
     pub fn pending_dead_letter(&self, key: &str) -> Result<Option<(i64, Vec<u8>)>> {
-        self.0.query_row("SELECT epoch,payload FROM inbox WHERE id=? AND done=2", [key], |r| Ok((r.get(0)?,r.get(1)?))).optional()
+        // One read snapshot: the gate check and payload read linearize together.
+        let tx=self.0.unchecked_transaction()?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
+        let row=tx.query_row("SELECT epoch,payload FROM inbox WHERE id=? AND done=2", [key], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        tx.commit()?;
+        Ok(row)
     }
 
     fn receipt_policy(tx:&rusqlite::Transaction<'_>)->Result<Option<ReceiptPolicy>> {
@@ -556,6 +575,7 @@ impl Inbox {
         if source==destination || source==[0;32] || destination==[0;32] {return Ok(false);}
         let policy=ReceiptPolicy::new(source,destination,secret);
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         let ok=match Self::receipt_policy(&tx)? {
             Some(existing)=>existing==policy,
             None=>tx.execute("UPDATE receipt_policy SET source=?,destination=?,key_commitment=? WHERE singleton=1 AND source IS NULL",params![&source[..],&destination[..],&policy.commitment[..]])?==1,
@@ -570,6 +590,7 @@ impl Inbox {
     pub fn authorize_dead_letter(&mut self,key:&str,epoch:i64,fence:i64,now:i64,secret:&[u8;32])->Result<Option<(Vec<u8>,[u8;32])>> {
         if epoch<=0 || fence<=0 || now<0 {return Ok(None);}
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         let Some(policy)=Self::receipt_policy(&tx)? else {return Ok(None);};
         if !policy.matches_key(secret) {return Ok(None);}
         if !Self::observe(&tx,now)? {return Ok(None);}
@@ -584,6 +605,7 @@ impl Inbox {
     pub fn confirm_authenticated_dead_letter(&mut self,key:&str,epoch:i64,fence:i64,now:i64,secret:&[u8;32],tag:&[u8;32])->Result<bool>{
         if epoch<=0 || fence<=0 || now<0 {return Ok(false);}
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         let Some(policy)=Self::receipt_policy(&tx)? else {return Ok(false);};
         if !policy.matches_key(secret) {return Ok(false);}
         let payload:Option<Vec<u8>>=tx.query_row("SELECT payload FROM inbox WHERE id=? AND epoch=? AND done=2 AND dlq_fence=? AND dlq_deadline>?",params![key,epoch,fence,now],|r|r.get(0)).optional()?;
@@ -604,6 +626,7 @@ impl Inbox {
     pub fn confirm_dead_letter(&mut self, key: &str, epoch: i64) -> Result<bool> {
         if epoch <= 0 { return Ok(false); }
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         if Self::receipt_policy(&tx)?.is_some() {return Ok(false);}
         // A reserved pending intent cannot disappear through the legacy API.
         if Self::reservation(&tx)?.is_some_and(|(k,kind)|k==key&&kind==2) {return Ok(false);}
@@ -619,6 +642,7 @@ impl Inbox {
     pub fn claim_dead_letter(&mut self, key: &str, now: i64, ttl: i64) -> Result<Option<(i64,i64,Vec<u8>)>> {
         let Some(deadline) = now.checked_add(ttl).filter(|_| now>=0 && ttl>0) else { return Ok(None); };
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         if !Self::observe(&tx,now)? { return Ok(None); }
         if Self::reservation(&tx)?.is_some() {tx.commit()?;return Ok(None);}
         if !Self::can_dispatch(&tx,key,now)? { tx.commit()?; return Ok(None); }
@@ -632,6 +656,7 @@ impl Inbox {
     pub fn confirm_leased_dead_letter(&mut self,key:&str,epoch:i64,fence:i64,now:i64)->Result<bool>{
         if epoch<=0 || fence<=0 || now<0 { return Ok(false); }
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        checkpoint::guard_live_handle(&tx,self.1)?;
         if !Self::observe(&tx,now)? { return Ok(false); }
         if Self::receipt_policy(&tx)?.is_some() {return Ok(false);}
         let ok=Self::finish_dlq(&tx,key,epoch,fence,now)?;
