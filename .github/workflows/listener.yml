@@ -100,4 +100,10 @@ jobs:
           z3 -smt2 conformance/formal/provisioned_install.smt2 > /tmp/atto-provisioned-install.txt
           cat /tmp/atto-provisioned-install.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-provisioned-install.txt").read_text().split() == ["unsat"]*7 + ["sat"]*3'
+      - run: TMPDIR=/dev/shm python3 conformance/formal/bootstrap_recovery.py
+      - name: Verify bootstrap recovery safety
+        run: |
+          z3 -smt2 conformance/formal/bootstrap_recovery.smt2 > /tmp/atto-bootstrap-recovery.txt
+          cat /tmp/atto-bootstrap-recovery.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-bootstrap-recovery.txt").read_text().split() == ["unsat"]*8 + ["sat"]*4'
       - run: cargo test --manifest-path reference/listener/Cargo.toml
