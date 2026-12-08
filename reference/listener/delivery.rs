@@ -199,10 +199,14 @@ impl Inbox {
         let seq_exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sequence_policy')",[],|r|r.get(0))?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS sequence_policy(singleton INTEGER PRIMARY KEY CHECK(singleton=1),enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),high INTEGER NOT NULL CHECK(typeof(high)='integer' AND high>=0),CHECK(enabled=1 OR high=0));")?;
         if !seq_exists {tx.execute("INSERT INTO sequence_policy VALUES(1,0,0)",[])?;}
+        let has_retired:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('sequence_policy') WHERE name='retired')",[],|r|r.get(0))?;
+        if !has_retired {tx.execute_batch("ALTER TABLE sequence_policy ADD COLUMN retired INTEGER NOT NULL DEFAULT 0 CHECK(typeof(retired)='integer' AND retired>=0 AND retired<=high);")?;}
         let (enabled,high)=Self::sequence_state(&tx)?;
+        let retired=Self::retired_prefix(&tx)?;
+        if retired>high || (!enabled && retired!=0) {return Err(rusqlite::Error::InvalidQuery);}
         if enabled {
-            let bad:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE id!=printf('seq:%019lld',CAST(substr(id,5) AS INTEGER)) OR CAST(substr(id,5) AS INTEGER)<=0 OR CAST(substr(id,5) AS INTEGER)>?)",[high],|r|r.get(0))?;
-            if bad || count!=high || Self::receipt_policy(&tx)?.is_none() {return Err(rusqlite::Error::InvalidQuery);}
+            let bad:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE id!=printf('seq:%019lld',CAST(substr(id,5) AS INTEGER)) OR CAST(substr(id,5) AS INTEGER)<=? OR CAST(substr(id,5) AS INTEGER)>?)",params![retired,high],|r|r.get(0))?;
+            if bad || count!=high-retired || Self::receipt_policy(&tx)?.is_none() {return Err(rusqlite::Error::InvalidQuery);}
         }
         tx.commit()?;
         Ok(Self(db))
@@ -217,6 +221,38 @@ impl Inbox {
         let (enabled,high):(i64,i64)=tx.query_row("SELECT enabled,high FROM sequence_policy WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         if !(0..=1).contains(&enabled) || high<0 || (enabled==0 && high!=0) {return Err(rusqlite::Error::InvalidQuery);}
         Ok((enabled==1,high))
+    }
+
+    fn retired_prefix(tx:&rusqlite::Transaction<'_>)->Result<i64> {
+        let retired:i64=tx.query_row("SELECT retired FROM sequence_policy WHERE singleton=1",[],|r|r.get(0))?;
+        if retired<0 {return Err(rusqlite::Error::InvalidQuery);}
+        Ok(retired)
+    }
+
+    /// Trusted sequenced source only. Reclaims terminal source records, not destination
+    /// effects. At most 1024 identities per transaction. Old binaries must be stopped.
+    /// An identical watermark can be re-certified after a lost response or restart.
+    /// The receiver must authenticate, persist a monotonic floor and reject old tokens.
+    pub fn retire_source_prefix(&mut self,target:i64,secret:&[u8;32])->Result<Option<(i64,[u8;32])>> {
+        if target<=0 {return Ok(None);}
+        let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (enabled,high)=Self::sequence_state(&tx)?;
+        let old=Self::retired_prefix(&tx)?;
+        let Some(policy)=Self::receipt_policy(&tx)? else {return Ok(None);};
+        if !enabled || !policy.matches_key(secret) || target<old || target>high || target-old>1024 {return Ok(None);}
+        if target>old {
+            let lower=format!("seq:{old:019}");
+            let upper=format!("seq:{target:019}");
+            if Self::reservation(&tx)?.is_some_and(|(key,_)|key>lower && key<=upper) {return Ok(None);}
+            let (rows,bytes,terminal):(i64,i64,i64)=tx.query_row("SELECT count(*),coalesce(sum(length(CAST(id AS BLOB))+length(payload)),0),coalesce(sum(CASE WHEN done IN (1,3) THEN 1 ELSE 0 END),0) FROM inbox WHERE id>? AND id<=?",params![lower,upper],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            if rows!=target-old || terminal!=rows || bytes<0 {return Ok(None);}
+            if tx.execute("UPDATE inbox_usage SET rows_used=rows_used-?,bytes_used=bytes_used-? WHERE singleton=1 AND rows_used>=? AND bytes_used>=?",params![rows,bytes,rows,bytes])?!=1 {return Err(rusqlite::Error::InvalidQuery);}
+            let removed=tx.execute("DELETE FROM inbox WHERE id>? AND id<=? AND done IN (1,3)",params![lower,upper])?;
+            if i64::try_from(removed).ok()!=Some(rows) {return Err(rusqlite::Error::InvalidQuery);}
+            if tx.execute("UPDATE sequence_policy SET retired=? WHERE singleton=1 AND enabled=1 AND retired=? AND high>=?",params![target,old,target])?!=1 {return Err(rusqlite::Error::InvalidQuery);}
+        }
+        tx.commit()?;
+        Ok(Some((target,receipt::sign_retirement(secret,&policy.source,&policy.destination,target))))
     }
 
     /// Offline opt-in, only on an empty authenticated inbox. No disable API.
@@ -248,6 +284,8 @@ impl Inbox {
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (enabled,high)=Self::sequence_state(&tx)?;
         if enabled!=sequence.is_some() {return Ok(false);}
+        let retired=Self::retired_prefix(&tx)?;
+        if sequence.is_some_and(|n|n<=retired) {return Ok(false);}
         if sequence.is_some_and(|n|n<=0 || (n>high && high.checked_add(1)!=Some(n))) {return Ok(false);}
         let incoming = key.len().checked_add(payload.len()).and_then(|n| i64::try_from(n).ok());
         let Some(incoming) = incoming else { return Ok(false); };
