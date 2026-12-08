@@ -5,6 +5,8 @@ use std::time::Duration;
 pub struct Inbox(Connection);
 
 mod receipt;
+mod destination;
+pub use destination::Destination;
 pub use receipt::sign_destination_receipt;
 use receipt::{ReceiptPolicy, verify_receipt};
 
@@ -397,6 +399,21 @@ impl Inbox {
         };
         tx.commit()?;
         Ok(ok)
+    }
+
+    /// Authorize an immutable payload for a current live DLQ lease. The destination
+    /// may accept a delayed authorized request; source confirmation still requires
+    /// a current live fence. Use an independent destination database.
+    pub fn authorize_dead_letter(&mut self,key:&str,epoch:i64,fence:i64,now:i64,secret:&[u8;32])->Result<Option<(Vec<u8>,[u8;32])>> {
+        if epoch<=0 || fence<=0 || now<0 {return Ok(None);}
+        let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(policy)=Self::receipt_policy(&tx)? else {return Ok(None);};
+        if !policy.matches_key(secret) {return Ok(None);}
+        if !Self::observe(&tx,now)? {return Ok(None);}
+        let payload:Option<Vec<u8>>=tx.query_row("SELECT payload FROM inbox WHERE id=? AND epoch=? AND done=2 AND dlq_fence=? AND dlq_deadline>?",params![key,epoch,fence,now],|r|r.get(0)).optional()?;
+        let answer=payload.map(|p| {let tag=receipt::sign_delivery(secret,&policy.source,&policy.destination,key,epoch,fence,&p);(p,tag)});
+        tx.commit()?;
+        Ok(answer)
     }
 
     /// Authenticate the destination's durable acceptance for exactly this lease.

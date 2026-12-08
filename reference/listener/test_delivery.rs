@@ -605,3 +605,34 @@ fn authenticated_confirmation_fences_legacy_and_stale_receipts_across_reopen()->
     assert!(!a.confirm_authenticated_dead_letter("é\0😀",8,fresh,13,&secret,&tag)?);
     Ok(())
 }
+
+#[test]
+fn durable_destination_deduplicates_retries_after_source_expiry()->Result<()> {
+    use atto_listener_reference::Destination;
+    let dir=tempfile::tempdir().unwrap();
+    let source=[83;32];let dest=[68;32];let secret=[7;32];
+    let mut inbox=Inbox::open(dir.path().join("source"))?;
+    let dp=dir.path().join("destination");
+    let mut sink=Destination::open(&dp,source,dest,&secret,1,20)?;
+    assert!(inbox.require_authenticated_receipts(source,dest,&secret)?);
+    assert!(inbox.admit("q",b"x")?);
+    for now in 0..8 {assert!(inbox.claim("q",now,1)?.is_some());}
+    assert!(inbox.settle_exhausted("q",8)?);
+    let (_,f,_)=inbox.claim_dead_letter("q",8,5)?.unwrap();
+    let (payload,auth)=inbox.authorize_dead_letter("q",8,f,8,&secret)?.unwrap();
+    assert!(sink.accept("q",8,f,b"y",&secret,&auth)?.is_none());
+    let tag=sink.accept("q",8,f,&payload,&secret,&auth)?.unwrap();
+    assert!(sink.accept("q",8,f,&payload,&secret,&tag)?.is_none());
+    drop(sink);
+    assert!(Destination::open(&dp,source,[88;32],&secret,1,20).is_err());
+    let mut sink=Destination::open(&dp,source,dest,&secret,1,20)?;
+    assert!(!inbox.confirm_authenticated_dead_letter("q",8,f,13,&secret,&tag)?);
+    let (_,fresh,_)=inbox.claim_dead_letter("q",13,5)?.unwrap();
+    let (p2,a2)=inbox.authorize_dead_letter("q",8,fresh,13,&secret)?.unwrap();
+    let tag2=sink.accept("q",8,fresh,&p2,&secret,&a2)?.unwrap();
+    assert!(sink.accept("q",8,f,&payload,&secret,&auth)?.is_none());
+    assert!(inbox.confirm_authenticated_dead_letter("q",8,fresh,13,&secret,&tag2)?);
+    let db=rusqlite::Connection::open(&dp)?;
+    assert_eq!(db.query_row("SELECT count(*) FROM accepted",[],|r|r.get::<_,i64>(0))?,1);
+    Ok(())
+}
