@@ -12,7 +12,7 @@ pub enum ScheduledClaim {
 
 impl Inbox {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_inner(path, None, 65_536, 67_108_864, 1_024, 67_108_864)
+        Self::open_inner(path, None, 65_536, 67_108_864, 1_024, 67_108_864, 1_024)
     }
 
     /// Offline migration only: caller must establish a trusted time floor
@@ -20,23 +20,23 @@ impl Inbox {
     /// Stop all old coordinators before migration. Do not derive it from a lease deadline.
     pub fn open_with_trusted_floor(path: impl AsRef<Path>, floor: i64) -> Result<Self> {
         if floor < 0 { return Err(rusqlite::Error::InvalidQuery); }
-        Self::open_inner(path, Some(floor), 65_536, 67_108_864, 1_024, 67_108_864)
+        Self::open_inner(path, Some(floor), 65_536, 67_108_864, 1_024, 67_108_864, 1_024)
     }
 
     /// Immutable persisted capacity includes completed tombstones.
     pub fn open_with_capacity(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64) -> Result<Self> {
-        Self::open_inner(path, floor, max_rows, 67_108_864, 1_024, 67_108_864)
+        Self::open_inner(path, floor, max_rows, 67_108_864, 1_024, 67_108_864, 1_024)
     }
 
     /// Bound retained UTF-8 key bytes plus payload bytes, including tombstones.
     pub fn open_with_limits(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64) -> Result<Self> {
-        Self::open_inner(path, floor, max_rows, max_bytes, 1_024, max_bytes)
+        Self::open_inner(path, floor, max_rows, max_bytes, 1_024, max_bytes, 1_024)
     }
 
     /// Persist a global limit on simultaneously live dispatch leases. Offline migration only.
     /// This bounds valid leases, not zombie workers or external side effects.
     pub fn open_with_dispatch_limit(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64) -> Result<Self> {
-        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_bytes)
+        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_bytes, max_active)
     }
 
     fn active_count(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<i64> {
@@ -45,7 +45,16 @@ impl Inbox {
 
     /// Separate active-payload cap; counts both dispatch kinds under one policy.
     pub fn open_with_dispatch_budgets(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64, max_active_bytes: i64) -> Result<Self> {
-        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_active_bytes)
+        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_active_bytes, max_active)
+    }
+
+    /// Shared normal/DLQ subscription quota. Legacy constructors use the global limit.
+    pub fn open_with_subscription_limit(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64, max_per_subscription: i64) -> Result<Self> {
+        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_bytes, max_per_subscription)
+    }
+
+    pub fn open_with_subscription_budgets(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64, max_active_bytes: i64, max_per_subscription: i64) -> Result<Self> {
+        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_active_bytes, max_per_subscription)
     }
 
     fn live_usage(tx: &rusqlite::Transaction<'_>, now:i64) -> Result<(i64,i64)> {
@@ -60,10 +69,13 @@ impl Inbox {
         let byte_cap:i64=tx.query_row("SELECT max_active_bytes FROM dispatch_byte_policy WHERE singleton=1",[],|r|r.get(0))?;
         let (active,used)=Self::live_usage(tx,now)?;
         let incoming:Option<i64>=tx.query_row("SELECT length(payload) FROM inbox WHERE id=?",[key],|r|r.get(0)).optional()?;
-        Ok(incoming.is_some_and(|n| n>=0 && n<=byte_cap && used>=0 && used<=byte_cap-n && active<cap))
+        let scoped_cap:i64=tx.query_row("SELECT max_per_subscription FROM subscription_policy WHERE singleton=1",[],|r|r.get(0))?;
+        let scoped:i64=tx.query_row("SELECT count(*) FROM inbox WHERE subscription=(SELECT subscription FROM inbox WHERE id=?) AND ((done=0 AND deadline>?) OR (done=2 AND dlq_deadline>?))",params![key,now,now],|r|r.get(0))?;
+        Ok(incoming.is_some_and(|n| n>=0 && n<=byte_cap && used>=0 && used<=byte_cap-n && active<cap && scoped<scoped_cap))
     }
 
-    fn open_inner(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64, max_active_bytes:i64) -> Result<Self> {
+    fn open_inner(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64, max_active_bytes:i64, max_per_subscription:i64) -> Result<Self> {
+        if max_per_subscription<=0 || max_per_subscription>max_active { return Err(rusqlite::Error::InvalidQuery); }
         if max_active_bytes<=0 || max_active_bytes>max_bytes { return Err(rusqlite::Error::InvalidQuery); }
         if max_active <= 0 { return Err(rusqlite::Error::InvalidQuery); }
         if max_bytes <= 0 { return Err(rusqlite::Error::InvalidQuery); }
@@ -142,6 +154,19 @@ impl Inbox {
         if stored_active != max_active || stored_active_bytes != max_active_bytes || active>max_active || active_bytes>max_active_bytes {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        let has_subscription:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('inbox') WHERE name='subscription')",[],|r|r.get(0))?;
+        if !has_subscription {
+            tx.execute_batch("ALTER TABLE inbox ADD COLUMN subscription INTEGER NOT NULL DEFAULT 0 CHECK(typeof(subscription)='integer' AND subscription>=0);")?;
+        }
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS subscription_policy (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), max_per_subscription INTEGER NOT NULL CHECK(typeof(max_per_subscription)='integer' AND max_per_subscription>0)
+        );
+        CREATE INDEX IF NOT EXISTS inbox_subscription_normal ON inbox(subscription,done,deadline);
+        CREATE INDEX IF NOT EXISTS inbox_subscription_dlq ON inbox(subscription,done,dlq_deadline);")?;
+        tx.execute("INSERT OR IGNORE INTO subscription_policy VALUES(1,?)",[max_per_subscription])?;
+        let stored_scope:i64=tx.query_row("SELECT max_per_subscription FROM subscription_policy WHERE singleton=1",[],|r|r.get(0))?;
+        let over_scope:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE (done=0 AND deadline>?) OR (done=2 AND dlq_deadline>?) GROUP BY subscription HAVING count(*)>?)",params![tick,tick,max_per_subscription],|r|r.get(0))?;
+        if stored_scope!=max_per_subscription || over_scope {return Err(rusqlite::Error::InvalidQuery);}
         let scheduler_exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch_scheduler')",[],|r|r.get(0))?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS dispatch_scheduler (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -162,6 +187,12 @@ impl Inbox {
 
     /// True only after durable admission; false indicates identity collision or capacity exhaustion.
     pub fn admit(&mut self, key: &str, payload: &[u8]) -> Result<bool> {
+        self.admit_in_subscription(key,payload,0)
+    }
+
+    /// Caller must authenticate and bind the subscription before admission.
+    pub fn admit_in_subscription(&mut self, key: &str, payload: &[u8], subscription:i64) -> Result<bool> {
+        if subscription<0 {return Ok(false);}
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let incoming = key.len().checked_add(payload.len()).and_then(|n| i64::try_from(n).ok());
         let Some(incoming) = incoming else { return Ok(false); };
@@ -169,8 +200,9 @@ impl Inbox {
         if incoming > limit { return Ok(false); }
         let existing: Option<bool> = tx.query_row("SELECT payload=? FROM inbox WHERE id=?", params![payload,key], |r| r.get(0)).optional()?;
         if let Some(same) = existing {
+            let stored:i64=tx.query_row("SELECT subscription FROM inbox WHERE id=?",[key],|r|r.get(0))?;
             tx.commit()?;
-            return Ok(same);
+            return Ok(same && stored==subscription);
         }
         // New messages must be dispatchable under the immutable active byte policy.
         let dispatch_cap:i64=tx.query_row("SELECT max_active_bytes FROM dispatch_byte_policy WHERE singleton=1",[],|r|r.get(0))?;
@@ -178,6 +210,7 @@ impl Inbox {
         // Reserve exactly once, in the same immediate transaction as insertion.
         if tx.execute("UPDATE inbox_usage SET rows_used=rows_used+1, bytes_used=bytes_used+? WHERE singleton=1 AND rows_used < (SELECT max_rows FROM inbox_policy WHERE singleton=1) AND bytes_used <= (SELECT max_bytes FROM inbox_byte_policy WHERE singleton=1)-?", params![incoming,incoming])? != 1 { return Ok(false); }
         tx.execute("INSERT INTO inbox(id,payload) VALUES (?,?)", params![key,payload])?;
+        tx.execute("UPDATE inbox SET subscription=? WHERE id=?",params![subscription,key])?;
         tx.commit()?;
         Ok(true)
     }
