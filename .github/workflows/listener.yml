@@ -23,6 +23,10 @@ jobs:
       - run: python3 reference/listener/verify_subscription.py
       - run: python3 reference/listener/verify_shared_subscription.py
       - run: python3 reference/listener/verify_destination.py
+      - run: |
+          cd reference/listener
+          python3 -c 'import verify_destination_schema as v; from pathlib import Path; s=Path("destination.rs").read_text(); assert all(q in s for q in (v.ROSTER,v.SCHEMA,v.COLUMN,v.RENAME,v.VALID))'
+          TMPDIR=/dev/shm python3 verify_destination_schema.py
       - run: python3 reference/listener/verify_explicit_install.py
       - run: python3 reference/listener/verify_destination_usage.py
       - run: python3 reference/listener/verify_sequence.py
@@ -156,4 +160,9 @@ jobs:
           z3 -smt2 conformance/formal/fifo_fence.smt2 > /tmp/atto-fifo-fence.txt
           cat /tmp/atto-fifo-fence.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-fifo-fence.txt").read_text().split() == ["unsat"]*8 + ["sat"]*3'
+      - name: Verify destination schema transition
+        run: |
+          z3 -smt2 conformance/formal/destination_schema.smt2 > /tmp/atto-dest-schema.txt
+          cat /tmp/atto-dest-schema.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-dest-schema.txt").read_text().split() == ["unsat"]*7 + ["sat"]*3'
       - run: cargo test --manifest-path reference/listener/Cargo.toml

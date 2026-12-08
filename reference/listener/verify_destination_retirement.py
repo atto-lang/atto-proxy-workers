@@ -6,9 +6,9 @@ import tempfile
 from pathlib import Path
 
 REFUND = "UPDATE destination_usage SET rows_used=rows_used-?,bytes_used=bytes_used-? WHERE singleton=1 AND rows_used>=? AND bytes_used>=?"
-DELETE = "DELETE FROM accepted WHERE id<=? AND committed=1"
+DELETE = "DELETE FROM accepted_v2 WHERE id<=? AND committed=1"
 ADVANCE = "UPDATE destination_retirement SET floor=? WHERE singleton=1 AND enabled=1 AND floor=?"
-SCAN = "SELECT count(*),coalesce(sum(length(CAST(id AS BLOB))+length(payload)+16),0),coalesce(sum(CASE WHEN committed=1 THEN 0 ELSE 1 END),0) FROM accepted WHERE id<=?"
+SCAN = "SELECT count(*),coalesce(sum(length(CAST(id AS BLOB))+length(payload)+16),0),coalesce(sum(CASE WHEN committed=1 THEN 0 ELSE 1 END),0) FROM accepted_v2 WHERE id<=?"
 
 def key(n): return f"seq:{n:019}"
 def charge(p): return 39+len(p)
@@ -16,13 +16,13 @@ def connect(path):
     d=sqlite3.connect(path,isolation_level=None);d.execute('PRAGMA synchronous=FULL');return d
 
 def setup(d, floor, rows):
-    d.executescript('CREATE TABLE accepted(id TEXT PRIMARY KEY,payload BLOB,committed INTEGER);CREATE TABLE destination_usage(singleton INTEGER PRIMARY KEY,rows_used INTEGER,bytes_used INTEGER);CREATE TABLE destination_retirement(singleton INTEGER PRIMARY KEY,enabled INTEGER,floor INTEGER);')
+    d.executescript('CREATE TABLE accepted_v2(id TEXT PRIMARY KEY,payload BLOB,committed INTEGER);CREATE TABLE destination_usage(singleton INTEGER PRIMARY KEY,rows_used INTEGER,bytes_used INTEGER);CREATE TABLE destination_retirement(singleton INTEGER PRIMARY KEY,enabled INTEGER,floor INTEGER);')
     d.execute('INSERT INTO destination_retirement VALUES(1,1,?)',(floor,))
-    d.executemany('INSERT INTO accepted VALUES(?,?,?)',[(key(n),p,c) for n,p,c in rows])
+    d.executemany('INSERT INTO accepted_v2 VALUES(?,?,?)',[(key(n),p,c) for n,p,c in rows])
     d.execute('INSERT INTO destination_usage VALUES(1,?,?)',(len(rows),sum(charge(p) for _,p,_ in rows)))
 
 def snapshot(d):
-    return (d.execute('SELECT floor FROM destination_retirement').fetchone()[0],tuple((int(k[4:]),p,c) for k,p,c in d.execute('SELECT id,payload,committed FROM accepted ORDER BY id')),d.execute('SELECT rows_used,bytes_used FROM destination_usage').fetchone())
+    return (d.execute('SELECT floor FROM destination_retirement').fetchone()[0],tuple((int(k[4:]),p,c) for k,p,c in d.execute('SELECT id,payload,committed FROM accepted_v2 ORDER BY id')),d.execute('SELECT rows_used,bytes_used FROM destination_usage').fetchone())
 
 def apply(d,target,authenticated,mut=None):
     floor=d.execute('SELECT floor FROM destination_retirement').fetchone()[0]
@@ -31,7 +31,7 @@ def apply(d,target,authenticated,mut=None):
         rows,bytes_,pending=d.execute(SCAN,(key(target),)).fetchone()
         if pending and mut!='pending':return False
         if mut=='pending':
-            d.execute('DELETE FROM accepted WHERE id<=?',(key(target),))
+            d.execute('DELETE FROM accepted_v2 WHERE id<=?',(key(target),))
         else:
             assert d.execute(DELETE,(key(target),)).rowcount==rows
         if mut!='refund':assert d.execute(REFUND,(rows,bytes_,rows,bytes_)).rowcount==1
