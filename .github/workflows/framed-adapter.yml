@@ -25,3 +25,9 @@ jobs:
           result=$(z3 -smt2 conformance/formal/framed-ack.smt2)
           printf '%s\n' "$result"
           test "$result" = "$(printf 'unsat\n%.0s' 1 2 3 4; printf 'sat\n%.0s' 1 2)"
+      - run: go test -race -count=100 -timeout=60s -run '^TestInbound' ./...
+        working-directory: sdk/golang
+      - run: |
+          result=$(z3 -smt2 conformance/formal/framed-inbound.smt2)
+          printf '%s\n' "$result"
+          test "$result" = "$(printf 'unsat\n%.0s' 1 2 3 4 5; printf 'sat\n%.0s' 1 2 3)"

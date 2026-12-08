@@ -15,7 +15,7 @@ var ErrFramedRejected = errors.New("framed session admission rejected")
 // streams or apply authenticated ACKs. The caller transfers exclusive ownership
 // of conn and must not mutate payload until TrySend returns. No queued writes.
 // Logical/physical quotas cover payload bytes; one four-byte header is extra.
-// This adapter does not authenticate the peer or implement inbound framing.
+// This adapter does not authenticate the peer or interpret inbound payloads.
 type FramedSession struct {
 	self           *FramedSession
 	mu             sync.Mutex
@@ -23,6 +23,7 @@ type FramedSession struct {
 	ledger         *Ledger
 	completed      map[Handle]uint64
 	busy           bool
+	reading        bool
 	closeOnce      sync.Once
 	closeErr       error
 	closeConfirmed bool
@@ -95,7 +96,7 @@ func (s *FramedSession) Retire(h Handle) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.closeConfirmed || !s.ledger.RetireAfterDisposal(h) {
+	if !s.closeConfirmed || s.reading || !s.ledger.RetireAfterDisposal(h) {
 		return false
 	}
 	delete(s.completed, h)
