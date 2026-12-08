@@ -373,3 +373,130 @@ fn recovery_saturates_deadline_and_settles_exhaustion() -> Result<()> {
     assert!(a.claim_recovered("edge",i64::MAX,1)?.is_none());
     Ok(())
 }
+
+#[test]
+fn dlq_dispatch_fences_survive_reopen_and_disable_legacy_confirmation() -> Result<()> {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("dlq-dispatch.db");
+    let mut a=Inbox::open_with_dispatch_limit(&path,None,10,100,1)?;
+    for key in ["a","b"] {
+        assert!(a.admit(key,b"x")?);
+        for now in 0..8 {
+            // use nondecreasing time across both message histories
+            let tick=if key=="a" {now} else {now+8};
+            assert_eq!(a.claim(key,tick,1)?.unwrap().0,now+1);
+        }
+        assert!(a.settle_exhausted(key,if key=="a" {8} else {16})?);
+    }
+    let (e,f,p)=a.claim_dead_letter("a",16,5)?.unwrap();
+    assert_eq!((e,f,p),(8,1,b"x".to_vec()));
+    assert!(a.claim_dead_letter("b",16,5)?.is_none());
+    assert!(!a.confirm_dead_letter("a",8)?);
+    drop(a);
+    let mut a=Inbox::open_with_dispatch_limit(&path,None,10,100,1)?;
+    assert!(a.claim_dead_letter("a",20,5)?.is_none());
+    assert!(!a.confirm_leased_dead_letter("a",8,1,21)?);
+    assert_eq!(a.claim_dead_letter("a",21,5)?.unwrap().1,2);
+    assert!(!a.confirm_leased_dead_letter("a",8,1,21)?);
+    assert!(!a.confirm_leased_dead_letter("a",7,2,21)?);
+    assert!(a.confirm_leased_dead_letter("a",8,2,21)?);
+    assert!(a.claim_dead_letter("b",21,5)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn normal_and_dlq_share_active_count_and_payload_budget() -> Result<()> {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("shared.db");
+    let mut a=Inbox::open_with_dispatch_budgets(&path,None,20,100,2,5)?;
+    assert!(a.admit("dead",b"xxx")?);
+    for now in 0..8 { assert!(a.claim("dead",now,1)?.is_some()); }
+    assert!(a.settle_exhausted("dead",8)?);
+    assert!(a.admit("normal",b"xxx")?);
+    assert!(a.admit("small",b"xx")?);
+    let (_,f,_)=a.claim_dead_letter("dead",8,10)?.unwrap();
+    assert!(a.claim("normal",8,10)?.is_none());
+    let (e,_)=a.claim("small",8,10)?.unwrap();
+    drop(a);
+    assert!(Inbox::open_with_dispatch_budgets(&path,None,20,100,2,6).is_err());
+    let mut a=Inbox::open_with_dispatch_budgets(&path,None,20,100,2,5)?;
+    assert!(a.claim("normal",9,10)?.is_none());
+    assert!(a.confirm_leased_dead_letter("dead",8,f,9)?);
+    assert!(a.claim("normal",9,10)?.is_some());
+    assert!(a.complete("small",e,9)?);
+    Ok(())
+}
+#[test]
+fn active_count_is_shared_even_with_zero_payload() -> Result<()> {
+    let mut a=Inbox::open_with_dispatch_budgets(":memory:",None,20,100,1,1)?;
+    assert!(a.admit("dead",b"")?);
+    for now in 0..8 { assert!(a.claim("dead",now,1)?.is_some()); }
+    assert!(a.settle_exhausted("dead",8)?);
+    assert!(a.admit("normal",b"")?);
+    let (e,_)=a.claim("normal",8,5)?.unwrap();
+    assert!(a.claim_dead_letter("dead",8,5)?.is_none());
+    assert!(a.complete("normal",e,9)?);
+    assert!(a.claim_dead_letter("dead",9,5)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn oversized_new_admission_and_impossible_legacy_migration_fail_closed() -> Result<()> {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("oversize.db");
+    let mut a=Inbox::open_with_dispatch_budgets(&path,None,10,100,2,3)?;
+    assert!(!a.admit("oversized",b"xxxx")?);
+    assert!(a.admit("fits",b"xxx")?);
+    assert!(a.admit("fits",b"xxx")?);
+    drop(a);
+    let db=rusqlite::Connection::open(&path)?;
+    db.execute_batch("DROP TABLE dispatch_byte_policy;")?;
+    drop(db);
+    assert!(Inbox::open_with_dispatch_budgets(&path,None,10,100,2,2).is_err());
+    let mut a=Inbox::open_with_dispatch_budgets(&path,None,10,100,2,3)?;
+    assert!(a.claim("fits",0,1)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn scheduled_reservation_drains_count_and_rejects_renewal_and_targeted_claims() -> Result<()> {
+    use atto_listener_reference::ScheduledClaim;
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("schedule.db");
+    let mut a=Inbox::open_with_dispatch_budgets(&path,None,20,100,1,5)?;
+    assert!(a.admit("a",b"xxx")?);
+    assert!(a.admit("b",b"xxxxx")?);
+    assert!(a.admit("c",b"x")?);
+    assert!(matches!(a.claim_scheduled(0,5)?,Some(ScheduledClaim::Normal{key,..}) if key=="a"));
+    assert!(a.claim_scheduled(0,5)?.is_none());
+    assert!(!a.renew("a",1,1,10)?);
+    assert!(a.claim("c",1,5)?.is_none());
+    assert!(a.claim_recovered("c",1,5)?.is_none());
+    drop(a);
+    let mut a=Inbox::open_with_dispatch_budgets(&path,None,20,100,1,5)?;
+    assert!(a.claim_scheduled(4,5)?.is_none());
+    assert!(matches!(a.claim_scheduled(5,5)?,Some(ScheduledClaim::Normal{key,..}) if key=="b"));
+    assert!(a.complete("b",1,5)?);
+    assert!(matches!(a.claim_scheduled(5,5)?,Some(ScheduledClaim::Normal{key,..}) if key=="c"));
+    Ok(())
+}
+#[test]
+fn scheduled_dlq_reservation_blocks_legacy_confirm_and_survives_reopen() -> Result<()> {
+    use atto_listener_reference::ScheduledClaim;
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("schedule-dlq.db");
+    let mut a=Inbox::open_with_dispatch_budgets(&path,None,20,100,1,5)?;
+    assert!(a.admit("z",b"x")?);
+    for now in 0..8 {assert!(a.claim("z",now,1)?.is_some());}
+    assert!(a.settle_exhausted("z",8)?);
+    assert!(a.admit("a",b"x")?);
+    assert!(a.claim("a",8,5)?.is_some());
+    assert!(a.claim_scheduled(8,5)?.is_none());
+    assert!(!a.confirm_dead_letter("z",8)?);
+    assert!(a.claim_dead_letter("z",8,5)?.is_none());
+    drop(a);
+    let mut a=Inbox::open_with_dispatch_budgets(&path,None,20,100,1,5)?;
+    assert!(matches!(a.claim_scheduled(13,5)?,Some(ScheduledClaim::DeadLetter{key,fence:1,..}) if key=="z"));
+    assert!(a.confirm_leased_dead_letter("z",8,1,13)?);
+    Ok(())
+}
