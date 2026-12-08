@@ -1,5 +1,5 @@
 //! Authenticated lower-bound checkpoints. External freshness and storage are
-//! operator responsibilities. These APIs do not enforce a mandatory startup gate.
+//! operator responsibilities. Checked open activates a local mandatory gate.
 use crate::receipt::ReceiptPolicy;
 use hmac::{Hmac,Mac};
 use sha2::Sha256;
@@ -48,5 +48,22 @@ mod tests{
         for (value,want) in [(0,"b88f5ef3517248e63caf9b5b4608641969932e6f72822cf1bcf967656789e38a"),(i64::MAX,"5f246f05e3857843e3f3ddfca68165071c3cb9d264c55106e1de065f72f145aa")]{
             let cp=DestinationCheckpoint::sign(&policy,&key,[value]).unwrap();assert_eq!(hex(&cp.tag),want);assert!(cp.accepts(&policy,&key,[value]));
         }
+    }
+}
+
+// Called inside the same immediate transaction as open-time state validation.
+// Offline activation: old processes must already be stopped.
+pub(crate) fn enforce_open_gate(tx:&rusqlite::Transaction<'_>,evidence:Option<bool>)->rusqlite::Result<()>{
+    let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='checkpoint_open_gate')",[],|r|r.get(0))?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS checkpoint_open_gate(singleton INTEGER PRIMARY KEY CHECK(singleton=1), required INTEGER NOT NULL CHECK(typeof(required)='integer' AND required IN (0,1)));")?;
+    if !exists {tx.execute("INSERT INTO checkpoint_open_gate VALUES(1,0)",[])?;}
+    let required:i64=tx.query_row("SELECT required FROM checkpoint_open_gate WHERE singleton=1",[],|r|r.get(0))?;
+    match (required,evidence){
+        (0,None)=>Ok(()),
+        (0|1,Some(true))=>{
+            if tx.execute("UPDATE checkpoint_open_gate SET required=1 WHERE singleton=1 AND required IN (0,1)",[])?!=1{return Err(rusqlite::Error::InvalidQuery);}
+            Ok(())
+        }
+        _=>Err(rusqlite::Error::InvalidQuery)
     }
 }

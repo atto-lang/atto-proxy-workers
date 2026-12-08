@@ -8,6 +8,14 @@ pub struct Destination { db:Connection, policy:ReceiptPolicy, max_rows:i64, max_
 
 impl Destination {
     pub fn open(path:impl AsRef<Path>,source:[u8;32],destination:[u8;32],secret:&[u8;32],max_rows:i64,max_bytes:i64)->Result<Self> {
+        Self::open_inner(path,source,destination,secret,max_rows,max_bytes,None)
+    }
+    /// Use a trusted latest external checkpoint. Successful checked open
+    /// permanently enables the local restore gate.
+    pub fn open_checked(path:impl AsRef<Path>,source:[u8;32],destination:[u8;32],secret:&[u8;32],max_rows:i64,max_bytes:i64,minimum:&crate::DestinationCheckpoint)->Result<Self>{
+        Self::open_inner(path,source,destination,secret,max_rows,max_bytes,Some(minimum))
+    }
+    fn open_inner(path:impl AsRef<Path>,source:[u8;32],destination:[u8;32],secret:&[u8;32],max_rows:i64,max_bytes:i64,minimum:Option<&crate::DestinationCheckpoint>)->Result<Self> {
         if source==destination || source==[0;32] || destination==[0;32] || max_rows<=0 || max_bytes<=0 {return Err(rusqlite::Error::InvalidQuery);}
         let policy=ReceiptPolicy::new(source,destination,secret);
         let mut db=Connection::open(path)?;
@@ -41,6 +49,8 @@ impl Destination {
             let bad:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM accepted WHERE id!=printf('seq:%019lld',CAST(substr(id,5) AS INTEGER)) OR id<=?) OR EXISTS(SELECT id FROM accepted GROUP BY id HAVING count(*)>1)",[format!("seq:{floor:019}")],|r|r.get(0))?;
             if bad {return Err(rusqlite::Error::InvalidQuery);}
         }
+        let evidence=minimum.map(|cp|enabled&&cp.accepts(&policy,secret,[floor]));
+        crate::checkpoint::enforce_open_gate(&tx,evidence)?;
         tx.commit()?;
         Ok(Self{db,policy,max_rows,max_bytes})
     }
