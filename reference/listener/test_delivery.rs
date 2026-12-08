@@ -283,3 +283,50 @@ fn exhausted_expiration_cannot_reclaim_or_complete() -> Result<()> {
     assert_eq!(a.pending_dead_letter("q")?,Some((8,b"x".to_vec())));
     Ok(())
 }
+
+#[test]
+fn dispatch_limit_is_durable_and_releases_on_expiry_or_completion() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dispatch.db");
+    let mut a = Inbox::open_with_dispatch_limit(&path,None,10,100,1)?;
+    let mut b = Inbox::open_with_dispatch_limit(&path,None,10,100,1)?;
+    assert!(a.admit("a",b"x")?);
+    assert!(b.admit("b",b"x")?);
+    let (ea,_) = a.claim("a",0,10)?.unwrap();
+    assert!(b.claim("b",9,10)?.is_none());
+    assert!(!a.complete("a",ea,8)?);
+    assert!(a.renew("a",ea,9,10)?);
+    assert!(b.claim("b",10,10)?.is_none());
+    let (eb,_) = b.claim("b",19,10)?.unwrap();
+    assert!(!a.complete("a",ea,19)?);
+    assert!(b.complete("b",eb,19)?);
+    assert!(a.claim("a",19,10)?.is_some());
+    drop(a); drop(b);
+    assert!(Inbox::open_with_dispatch_limit(&path,None,10,100,2).is_err());
+    let mut c = Inbox::open_with_dispatch_limit(&path,None,10,100,1)?;
+    assert!(c.admit("c",b"x")?);
+    assert!(c.claim("c",20,10)?.is_none());
+    assert!(c.claim("c",29,10)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn dispatch_limit_serializes_different_message_claims() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dispatch-race.db");
+    let mut a = Inbox::open_with_dispatch_limit(&path,None,10,100,1)?;
+    for key in ["a","b","c","d"] { assert!(a.admit(key,b"x")?); }
+    drop(a);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let handles: Vec<_> = ["a","b","c","d"].into_iter().map(|key| {
+        let path = path.clone();
+        let barrier = barrier.clone();
+        std::thread::spawn(move || {
+            let mut db = Inbox::open_with_dispatch_limit(path,None,10,100,1).unwrap();
+            barrier.wait();
+            db.claim(key,0,10).unwrap().is_some()
+        })
+    }).collect();
+    assert_eq!(handles.into_iter().map(|h| h.join().unwrap() as usize).sum::<usize>(),1);
+    Ok(())
+}
