@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
+	"time"
 )
 
 var ErrFramedBusy = errors.New("framed session writer busy")
@@ -122,6 +124,19 @@ func (s *FramedSession) Retire(h Handle) bool {
 // header/payload writes. No monitor is held across blocking I/O. Any short or
 // failed write terminally fences the session before another send can enter.
 func (s *FramedSession) TrySend(h Handle, payload []byte) error {
+	return s.sendFrame(h, payload, time.Time{})
+}
+
+// TrySendUntil uses one absolute local deadline for the whole frame. The caller
+// must derive it from time.Now().Add, not a remote timestamp. Timed operations
+// own their direction's socket deadline and clear it before releasing admission.
+func (s *FramedSession) TrySendUntil(h Handle, payload []byte, deadline time.Time) error {
+	if deadline.IsZero() {
+		return ErrFramedRejected
+	}
+	return s.sendFrame(h, payload, deadline)
+}
+func (s *FramedSession) sendFrame(h Handle, payload []byte, deadline time.Time) error {
 	if s == nil || s.self != s {
 		return ErrFramedRejected
 	}
@@ -132,6 +147,10 @@ func (s *FramedSession) TrySend(h Handle, payload []byte) error {
 	if s.ledger.IsPoisoned() {
 		s.mu.Unlock()
 		return ErrFramedRejected
+	}
+	if deadlineExpired(deadline) {
+		s.mu.Unlock()
+		return os.ErrDeadlineExceeded
 	}
 	if s.busy {
 		s.mu.Unlock()
@@ -146,12 +165,27 @@ func (s *FramedSession) TrySend(h Handle, payload []byte) error {
 	s.mu.Unlock()
 	var header [4]byte
 	binary.BigEndian.PutUint32(header[:], uint32(len(payload)))
-	_, err := writeStrict(s.conn, header[:])
+	var err error
+	if !deadline.IsZero() {
+		err = s.conn.SetWriteDeadline(deadline)
+	}
+	if err == nil {
+		_, err = writeBefore(s.conn, header[:], deadline)
+	}
 	written := 0
 	if err == nil {
-		written, err = writeStrict(s.conn, payload)
+		written, err = writeBefore(s.conn, payload, deadline)
+	}
+	if err == nil && !deadline.IsZero() {
+		err = s.conn.SetWriteDeadline(time.Time{})
 	}
 	s.mu.Lock()
+	if err == nil && deadlineExpired(deadline) {
+		err = os.ErrDeadlineExceeded
+	}
+	if err == nil && s.ledger.IsPoisoned() {
+		err = ErrFramedRejected
+	}
 	// A valid receipt must settle. If an internal invariant fails, fail closed
 	// and retain the charge rather than inventing a successful settlement.
 	if !s.ledger.FinishFramedSend(p, uint64(written), err == nil) {

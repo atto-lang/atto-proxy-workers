@@ -1,0 +1,26 @@
+(set-logic QF_LIA)
+; Abstract per-direction lifecycle. A single owner holds the direction from
+; admission until I/O and deadline setter/clear callbacks have returned.
+(declare-const busy Bool)(declare-const armed Bool)(declare-const poison Bool)
+(declare-const expired Bool)(declare-const late Bool)(declare-const ok Bool)
+(declare-const event Int)
+; events: admit, arm, clear, finish, poison, stutter
+(assert (and (<= 0 event) (<= event 5) (=> armed busy)))
+(define-fun admit () Bool (and (= event 0) (not busy) (not poison) (not expired)))
+(define-fun arm () Bool (and (= event 1) busy (not armed) (not poison)))
+(define-fun clear () Bool (and (= event 2) busy armed))
+(define-fun finish () Bool (and (= event 3) busy))
+(define-fun publish () Bool (and finish (not armed) (not poison) (not late) ok))
+(define-fun bn () Bool (or admit (and busy (not finish))))
+(define-fun an () Bool (or arm (and armed (not clear) (not finish))))
+(define-fun pn () Bool (or poison (= event 4) (and finish (not publish))))
+(push)(assert an)(assert (not bn))(check-sat)(pop)
+(push)(assert admit)(assert (or busy expired poison))(check-sat)(pop)
+(push)(assert publish)(assert (or armed late poison (not ok)))(check-sat)(pop)
+(push)(assert finish)(assert (not publish))(assert (not pn))(check-sat)(pop)
+(push)(assert poison)(assert (not pn))(check-sat)(pop)
+(push)(assert (or arm clear))(assert (not busy))(check-sat)(pop)
+; Negative controls: publish before clearing, after expiry, after poison.
+(push)(assert finish)(assert armed)(assert (not poison))(assert (not late))(assert ok)(check-sat)(pop)
+(push)(assert finish)(assert (not armed))(assert (not poison))(assert late)(assert ok)(check-sat)(pop)
+(push)(assert finish)(assert (not armed))(assert poison)(assert (not late))(assert ok)(check-sat)(pop)
