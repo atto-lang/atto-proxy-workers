@@ -26,4 +26,5 @@ jobs:
       - run: python3 reference/listener/verify_explicit_install.py
       - run: python3 reference/listener/verify_destination_usage.py
       - run: python3 reference/listener/verify_sequence.py
+      - run: python3 reference/listener/verify_fence_crash.py
       - run: cargo test --manifest-path reference/listener/Cargo.toml
