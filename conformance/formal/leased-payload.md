@@ -1,0 +1,3 @@
+# Ownership-charged input payloads
+
+The Host budget counts queued Vec capacities plus outstanding ReceivedMessage lease capacities. A leased receive transfers charge rather than releasing it. Cancellation, completion and actor termination do not discharge a lease. Drop frees its payload before subtracting its charge; another thread may drop a lease. Admission can conservatively reject during a concurrent release. Legacy receive transfers ownership outside the budget; Worker uses receive_leased. Neither API bounds pre-admission allocations, response allocations, collection metadata or allocator overhead. This is not a process RSS limit.
