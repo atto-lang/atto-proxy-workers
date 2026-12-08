@@ -37,7 +37,7 @@ def verify():
                         assert db.execute('PRAGMA integrity_check').fetchone()==('ok',)
                     total+=1
     with contextlib.closing(connect()) as db:
-        init(db);m=2**63-1;db.execute('UPDATE writer_policy SET high=?',(m-1,))
+        init(db);m=2**63-1;db.execute('UPDATE writer_policy_v2 SET high=?',(m-1,))
         assert db.execute(SQL['ADVANCE'],(m-1,)).rowcount==1
         assert db.execute(SQL['ADVANCE'],(m,)).rowcount==0
         assert db.execute(SQL['READ']).fetchone()==(m,2)
