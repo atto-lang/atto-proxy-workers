@@ -15,6 +15,8 @@ mod writer_authority;
 pub use writer_authority::{WriterAuthority,WriterGrant,WriterOp,sign_writer_grant};
 mod writer_scoped;
 pub use writer_scoped::{ScopedWriterAuthority,sign_scoped_writer_grant,sign_worker_rekey};
+mod writer_ticket;
+pub use writer_ticket::{TicketWriterAuthority,derive_ticket_key,sign_ticket_writer_grant,sign_ticket_root_rekey};
 mod writer_auth;
 pub use writer_auth::sign_writer_retirement_ack;
 pub use receipt::{sign_destination_receipt,LeaseTokenV2,ReceiptDomainV2,sign_v2,verify_v2};
