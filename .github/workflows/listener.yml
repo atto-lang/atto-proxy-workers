@@ -40,4 +40,9 @@ jobs:
           cat /tmp/atto-tuple-proof.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-tuple-proof.txt").read_text().split() == ["unsat"]*5 + ["sat"]*2'
       - run: node conformance/formal/prefix-retirement.mjs
+      - name: Check abstract prefix retirement induction
+        run: |
+          z3 -smt2 conformance/formal/prefix_retirement_induction.smt2 > /tmp/atto-prefix-proof.txt
+          cat /tmp/atto-prefix-proof.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-prefix-proof.txt").read_text().split() == ["unsat"]*6 + ["sat"]*3'
       - run: cargo test --manifest-path reference/listener/Cargo.toml
