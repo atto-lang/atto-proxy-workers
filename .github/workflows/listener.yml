@@ -48,4 +48,5 @@ jobs:
       - run: python3 reference/listener/verify_retirement_ack.py
       - run: python3 reference/listener/verify_destination_retirement.py
       - run: python3 reference/listener/verify_retirement_window.py
+      - run: python3 reference/listener/verify_checkpoint_gate.py
       - run: cargo test --manifest-path reference/listener/Cargo.toml

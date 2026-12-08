@@ -866,3 +866,28 @@ fn trusted_external_checkpoint_rejects_stale_source_and_destination()->Result<()
     assert!(!a.validate_source_checkpoint(&secret,&tampered)?);
     Ok(())
 }
+
+#[test]
+fn checked_open_activates_gate_and_rejects_unchecked_reopen()->Result<()>{
+    use atto_listener_reference::Destination;
+    let dir=tempfile::tempdir().unwrap();let sp=dir.path().join("src");let dp=dir.path().join("dst");
+    let src=[83;32];let dst=[68;32];let secret=[7;32];
+    let mut a=Inbox::open(&sp)?;let mut b=Destination::open(&dp,src,dst,&secret,2,100)?;
+    assert!(a.require_authenticated_receipts(src,dst,&secret)?);
+    assert!(a.enable_sequential_admission()?);assert!(b.enable_sequential_retirement()?);
+    let sc=a.source_checkpoint(&secret)?.unwrap();let dc=b.destination_checkpoint(&secret)?.unwrap();
+    drop(a);drop(b);
+    let mut invalid=sc.clone();invalid.tag[0]^=1;
+    assert!(Inbox::open_checked(&sp,65536,67108864,1024,67108864,1024,&secret,&invalid).is_err());
+    assert!(Inbox::open(&sp).is_ok());
+    drop(Inbox::open_checked(&sp,65536,67108864,1024,67108864,1024,&secret,&sc)?);
+    drop(Destination::open_checked(&dp,src,dst,&secret,2,100,&dc)?);
+    assert!(Inbox::open(&sp).is_err());
+    assert!(Inbox::open_with_trusted_floor(&sp,1).is_err());
+    assert!(Destination::open(&dp,src,dst,&secret,2,100).is_err());
+    assert!(Inbox::open_checked(&sp,65536,67108864,1024,67108864,1024,&secret,&sc).is_ok());
+    assert!(Destination::open_checked(&dp,src,dst,&secret,2,100,&dc).is_ok());
+    let db=rusqlite::Connection::open(&sp)?;db.execute("DELETE FROM checkpoint_open_gate",[])?;drop(db);
+    assert!(Inbox::open_checked(&sp,65536,67108864,1024,67108864,1024,&secret,&sc).is_err());
+    Ok(())
+}

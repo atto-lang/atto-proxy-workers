@@ -20,7 +20,7 @@ pub enum ScheduledClaim {
 
 impl Inbox {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_inner(path, None, 65_536, 67_108_864, 1_024, 67_108_864, 1_024)
+        Self::open_inner(path, None, 65_536, 67_108_864, 1_024, 67_108_864, 1_024, None)
     }
 
     /// Offline migration only: caller must establish a trusted time floor
@@ -28,23 +28,23 @@ impl Inbox {
     /// Stop all old coordinators before migration. Do not derive it from a lease deadline.
     pub fn open_with_trusted_floor(path: impl AsRef<Path>, floor: i64) -> Result<Self> {
         if floor < 0 { return Err(rusqlite::Error::InvalidQuery); }
-        Self::open_inner(path, Some(floor), 65_536, 67_108_864, 1_024, 67_108_864, 1_024)
+        Self::open_inner(path, Some(floor), 65_536, 67_108_864, 1_024, 67_108_864, 1_024, None)
     }
 
     /// Immutable persisted capacity includes completed tombstones.
     pub fn open_with_capacity(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64) -> Result<Self> {
-        Self::open_inner(path, floor, max_rows, 67_108_864, 1_024, 67_108_864, 1_024)
+        Self::open_inner(path, floor, max_rows, 67_108_864, 1_024, 67_108_864, 1_024, None)
     }
 
     /// Bound retained UTF-8 key bytes plus payload bytes, including tombstones.
     pub fn open_with_limits(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64) -> Result<Self> {
-        Self::open_inner(path, floor, max_rows, max_bytes, 1_024, max_bytes, 1_024)
+        Self::open_inner(path, floor, max_rows, max_bytes, 1_024, max_bytes, 1_024, None)
     }
 
     /// Persist a global limit on simultaneously live dispatch leases. Offline migration only.
     /// This bounds valid leases, not zombie workers or external side effects.
     pub fn open_with_dispatch_limit(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64) -> Result<Self> {
-        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_bytes, max_active)
+        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_bytes, max_active, None)
     }
 
     fn active_count(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<i64> {
@@ -53,16 +53,16 @@ impl Inbox {
 
     /// Separate active-payload cap; counts both dispatch kinds under one policy.
     pub fn open_with_dispatch_budgets(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64, max_active_bytes: i64) -> Result<Self> {
-        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_active_bytes, max_active)
+        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_active_bytes, max_active, None)
     }
 
     /// Shared normal/DLQ subscription quota. Legacy constructors use the global limit.
     pub fn open_with_subscription_limit(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64, max_per_subscription: i64) -> Result<Self> {
-        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_bytes, max_per_subscription)
+        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_bytes, max_per_subscription, None)
     }
 
     pub fn open_with_subscription_budgets(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64, max_active_bytes: i64, max_per_subscription: i64) -> Result<Self> {
-        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_active_bytes, max_per_subscription)
+        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_active_bytes, max_per_subscription, None)
     }
 
     fn live_usage(tx: &rusqlite::Transaction<'_>, now:i64) -> Result<(i64,i64)> {
@@ -82,7 +82,14 @@ impl Inbox {
         Ok(incoming.is_some_and(|n| n>=0 && n<=byte_cap && used>=0 && used<=byte_cap-n && active<cap && scoped<scoped_cap))
     }
 
-    fn open_inner(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64, max_active_bytes:i64, max_per_subscription:i64) -> Result<Self> {
+    /// Production restore entry point: use the latest independently retained
+    /// checkpoint. Passing a valid checkpoint permanently activates the local
+    /// open gate. No trusted clock-floor override is accepted on this path.
+    pub fn open_checked(path:impl AsRef<Path>,max_rows:i64,max_bytes:i64,max_active:i64,max_active_bytes:i64,max_per_subscription:i64,secret:&[u8;32],minimum:&SourceCheckpoint)->Result<Self>{
+        Self::open_inner(path,None,max_rows,max_bytes,max_active,max_active_bytes,max_per_subscription,Some((secret,minimum)))
+    }
+
+    fn open_inner(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64, max_active_bytes:i64, max_per_subscription:i64, checkpoint:Option<(&[u8;32],&SourceCheckpoint)>) -> Result<Self> {
         if max_per_subscription<=0 || max_per_subscription>max_active { return Err(rusqlite::Error::InvalidQuery); }
         if max_active_bytes<=0 || max_active_bytes>max_bytes { return Err(rusqlite::Error::InvalidQuery); }
         if max_active <= 0 { return Err(rusqlite::Error::InvalidQuery); }
@@ -213,6 +220,15 @@ impl Inbox {
             let old:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE id<=?)",[format!("seq:{retired:019}")],|r|r.get(0))?;
             if bad || old || count!=high-retired || Self::receipt_policy(&tx)?.is_none() {return Err(rusqlite::Error::InvalidQuery);}
         }
+        let evidence=match checkpoint {
+            None=>None,
+            Some((secret,minimum))=>{
+                let Some(policy)=Self::receipt_policy(&tx)? else{return Err(rusqlite::Error::InvalidQuery);};
+                let Some(current)=Self::checkpoint_state(&tx)? else{return Err(rusqlite::Error::InvalidQuery);};
+                Some(minimum.accepts(&policy,secret,current))
+            }
+        };
+        checkpoint::enforce_open_gate(&tx,evidence)?;
         tx.commit()?;
         Ok(Self(db))
     }
