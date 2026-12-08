@@ -209,7 +209,8 @@ impl Inbox {
         if i64::try_from(payload.len()).map_or(true,|n|n>dispatch_cap) { return Ok(false); }
         // Reserve exactly once, in the same immediate transaction as insertion.
         if tx.execute("UPDATE inbox_usage SET rows_used=rows_used+1, bytes_used=bytes_used+? WHERE singleton=1 AND rows_used < (SELECT max_rows FROM inbox_policy WHERE singleton=1) AND bytes_used <= (SELECT max_bytes FROM inbox_byte_policy WHERE singleton=1)-?", params![incoming,incoming])? != 1 { return Ok(false); }
-        tx.execute("INSERT INTO inbox(id,payload,subscription) VALUES (?,?,?)", params![key,payload,subscription])?;
+        tx.execute("INSERT INTO inbox(id,payload) VALUES (?,?)", params![key,payload])?;
+        tx.execute("UPDATE inbox SET subscription=? WHERE id=?",params![subscription,key])?;
         tx.commit()?;
         Ok(true)
     }
