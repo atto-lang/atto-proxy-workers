@@ -122,3 +122,14 @@ mod v2_tests {
         assert!(sign_v2(ReceiptDomainV2::Delivery,&secret,&source,&dest,"q",0,a,b"x").is_none());
     }
 }
+
+fn retirement_mac(secret:&[u8;32],source:&[u8;32],destination:&[u8;32],through:i64)->Hmac<Sha256>{
+    let mut mac=Hmac::<Sha256>::new_from_slice(secret).expect("fixed key");
+    mac.update(b"atto.listener.dlq.retire.v1\0");mac.update(source);mac.update(destination);mac.update(&through.to_be_bytes());mac
+}
+pub(crate) fn sign_retirement(secret:&[u8;32],source:&[u8;32],destination:&[u8;32],through:i64)->[u8;32]{
+    retirement_mac(secret,source,destination,through).finalize().into_bytes().into()
+}
+pub(crate) fn verify_retirement(secret:&[u8;32],source:&[u8;32],destination:&[u8;32],through:i64,tag:&[u8;32])->bool{
+    through>0&&retirement_mac(secret,source,destination,through).verify_slice(tag).is_ok()
+}
