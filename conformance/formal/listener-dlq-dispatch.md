@@ -1,0 +1,3 @@
+# Leased dead-letter dispatch
+
+An independent persisted fencing token and exclusive deadline guard pending DLQ intents. Original delivery epoch remains the stable destination deduplication identity with the key. The existing dispatch limit applies independently to normal and dead-letter live leases. Once a DLQ lease has been issued, the legacy confirmation path refuses the row. Only a trusted adapter may confirm durable destination acceptance; no authenticated receipt verification, shared count/byte cap, external exactly-once guarantee, or auto-dispatch runtime yet. Quiesce older writers for migration. Bounded SQL tests are not Rust execution receipts.
