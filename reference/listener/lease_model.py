@@ -37,8 +37,10 @@ def sql(db, rows, op, mutant=False):
             db.execute('INSERT INTO inbox(id,payload,epoch,done,deadline) VALUES(?,?,?,?,?)',(str(key),*row))
     kind, key, arg, now = op
     if kind == 'admit':
-        db.execute('INSERT OR IGNORE INTO inbox(id,payload) VALUES (?,?)',(str(key),arg))
-        result = db.execute('SELECT payload FROM inbox WHERE id=?',(str(key),)).fetchone()[0] == arg
+        existing = db.execute('SELECT payload=? FROM inbox WHERE id=?',(arg,str(key))).fetchone()
+        if existing is None:
+            db.execute('INSERT INTO inbox(id,payload) VALUES (?,?)',(str(key),arg))
+        result = existing is None or bool(existing[0])
     elif kind == 'claim':
         result = None if arg <= 0 else db.execute(CLAIM,(now+arg,str(key),now)).fetchone()
     else:
@@ -50,7 +52,7 @@ def sql(db, rows, op, mutant=False):
 def main():
     # Fail closed if the SQL statements in the Rust implementation drift.
     rust = ' '.join(Path(__file__).with_name('delivery.rs').read_text().split())
-    for query in (CLAIM, COMPLETE, 'INSERT OR IGNORE INTO inbox(id,payload) VALUES (?,?)'):
+    for query in (CLAIM, COMPLETE, 'INSERT INTO inbox(id,payload) VALUES (?,?)', 'SELECT payload=? FROM inbox WHERE id=?'):
         assert ' '.join(query.split()) in rust, query
     db=sqlite3.connect(':memory:'); db.execute(SCHEMA)
     frontier={(0,(None,None))}; seen=set(frontier); transitions=0; controls=0

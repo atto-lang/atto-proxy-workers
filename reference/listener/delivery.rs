@@ -65,12 +65,15 @@ impl Inbox {
         let used: i64 = tx.query_row("SELECT coalesce(sum(length(CAST(id AS BLOB))+length(payload)),0) FROM inbox", [], |r| r.get(0))?;
         if stored_bytes != max_bytes || used > max_bytes { return Err(rusqlite::Error::InvalidQuery); }
         // Offline migration: validate accounting once at open. Never repair drift silently.
+        let usage_exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_usage')", [], |r| r.get(0))?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS inbox_usage (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             rows_used INTEGER NOT NULL CHECK(typeof(rows_used)='integer' AND rows_used>=0),
             bytes_used INTEGER NOT NULL CHECK(typeof(bytes_used)='integer' AND bytes_used>=0)
         );")?;
-        tx.execute("INSERT OR IGNORE INTO inbox_usage VALUES (1,?,?)", params![count,used])?;
+        if !usage_exists {
+            tx.execute("INSERT INTO inbox_usage VALUES (1,?,?)", params![count,used])?;
+        }
         let accounted: (i64,i64) = tx.query_row("SELECT rows_used,bytes_used FROM inbox_usage WHERE singleton=1", [], |r| Ok((r.get(0)?,r.get(1)?)))?;
         if accounted != (count,used) { return Err(rusqlite::Error::InvalidQuery); }
         tx.commit()?;
