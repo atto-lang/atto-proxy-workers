@@ -1,0 +1,3 @@
+# Sequential admission v1
+
+Opt-in on an empty authenticated inbox. One global positive signed i64 sequence namespace, canonical `seq:` plus 19 zero-padded decimal digits; caller must supply stable contiguous sequence across retries, not allocate a new identity for each attempt. Both legacy admission APIs reject in sequence mode. Admission and high-water advance share the same immediate transaction with row/byte reservations; duplicates require same payload and subscription. Reopen verifies canonical keys, count equals high and authenticated mode. No reclamation, no broker offset translation, no rollback-resistant external anchor. Old binaries must be stopped before migration. This is a groundwork change, not retirement itself. Rust build pending.

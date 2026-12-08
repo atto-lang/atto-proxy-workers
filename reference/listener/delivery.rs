@@ -196,6 +196,14 @@ impl Inbox {
         );")?;
         if !auth_exists {tx.execute("INSERT INTO receipt_policy(singleton) VALUES(1)",[])?;}
         Self::receipt_policy(&tx)?;
+        let seq_exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sequence_policy')",[],|r|r.get(0))?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS sequence_policy(singleton INTEGER PRIMARY KEY CHECK(singleton=1),enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),high INTEGER NOT NULL CHECK(typeof(high)='integer' AND high>=0),CHECK(enabled=1 OR high=0));")?;
+        if !seq_exists {tx.execute("INSERT INTO sequence_policy VALUES(1,0,0)",[])?;}
+        let (enabled,high)=Self::sequence_state(&tx)?;
+        if enabled {
+            let bad:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE id!=printf('seq:%019lld',CAST(substr(id,5) AS INTEGER)) OR CAST(substr(id,5) AS INTEGER)<=0 OR CAST(substr(id,5) AS INTEGER)>?)",[high],|r|r.get(0))?;
+            if bad || count!=high || Self::receipt_policy(&tx)?.is_none() {return Err(rusqlite::Error::InvalidQuery);}
+        }
         tx.commit()?;
         Ok(Self(db))
     }
@@ -205,10 +213,42 @@ impl Inbox {
         self.admit_in_subscription(key,payload,0)
     }
 
+    fn sequence_state(tx:&rusqlite::Transaction<'_>)->Result<(bool,i64)> {
+        let (enabled,high):(i64,i64)=tx.query_row("SELECT enabled,high FROM sequence_policy WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        if !(0..=1).contains(&enabled) || high<0 || (enabled==0 && high!=0) {return Err(rusqlite::Error::InvalidQuery);}
+        Ok((enabled==1,high))
+    }
+
+    /// Offline opt-in, only on an empty authenticated inbox. No disable API.
+    /// Source adapter must provide a stable contiguous sequence on retries.
+    pub fn enable_sequential_admission(&mut self)->Result<bool> {
+        let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if Self::receipt_policy(&tx)?.is_none() {return Ok(false);}
+        if Self::sequence_state(&tx)?.0 {tx.commit()?;return Ok(true);}
+        let ok=tx.execute("UPDATE sequence_policy SET enabled=1 WHERE singleton=1 AND enabled=0 AND high=0 AND NOT EXISTS(SELECT 1 FROM inbox)",[])?==1;
+        tx.commit()?;
+        Ok(ok)
+    }
+
+    /// Canonical key is the global sequence, independent of subscription.
+    /// A new sequence must be exactly high+1; retry of a retained sequence
+    /// must match both payload and subscription. No deletion yet.
+    pub fn admit_sequenced(&mut self,sequence:i64,payload:&[u8],subscription:i64)->Result<bool> {
+        if sequence<=0 {return Ok(false);}
+        self.admit_inner(&format!("seq:{sequence:019}"),payload,subscription,Some(sequence))
+    }
+
     /// Caller must authenticate and bind the subscription before admission.
     pub fn admit_in_subscription(&mut self, key: &str, payload: &[u8], subscription:i64) -> Result<bool> {
+        self.admit_inner(key,payload,subscription,None)
+    }
+
+    fn admit_inner(&mut self,key:&str,payload:&[u8],subscription:i64,sequence:Option<i64>)->Result<bool>{
         if subscription<0 {return Ok(false);}
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (enabled,high)=Self::sequence_state(&tx)?;
+        if enabled!=sequence.is_some() {return Ok(false);}
+        if sequence.is_some_and(|n|n<=0 || (n>high && high.checked_add(1)!=Some(n))) {return Ok(false);}
         let incoming = key.len().checked_add(payload.len()).and_then(|n| i64::try_from(n).ok());
         let Some(incoming) = incoming else { return Ok(false); };
         let limit: i64 = tx.query_row("SELECT max_bytes FROM inbox_byte_policy WHERE singleton=1", [], |r| r.get(0))?;
@@ -219,6 +259,7 @@ impl Inbox {
             tx.commit()?;
             return Ok(same && stored==subscription);
         }
+        if sequence.is_some_and(|n|n<=high) {return Err(rusqlite::Error::InvalidQuery);}
         // New messages must be dispatchable under the immutable active byte policy.
         let dispatch_cap:i64=tx.query_row("SELECT max_active_bytes FROM dispatch_byte_policy WHERE singleton=1",[],|r|r.get(0))?;
         if i64::try_from(payload.len()).map_or(true,|n|n>dispatch_cap) { return Ok(false); }
@@ -226,6 +267,7 @@ impl Inbox {
         if tx.execute("UPDATE inbox_usage SET rows_used=rows_used+1, bytes_used=bytes_used+? WHERE singleton=1 AND rows_used < (SELECT max_rows FROM inbox_policy WHERE singleton=1) AND bytes_used <= (SELECT max_bytes FROM inbox_byte_policy WHERE singleton=1)-?", params![incoming,incoming])? != 1 { return Ok(false); }
         tx.execute("INSERT INTO inbox(id,payload) VALUES (?,?)", params![key,payload])?;
         tx.execute("UPDATE inbox SET subscription=? WHERE id=?",params![subscription,key])?;
+        if sequence.is_some() && tx.execute("UPDATE sequence_policy SET high=high+1 WHERE singleton=1 AND enabled=1 AND high<9223372036854775807 AND high=?",[high])?!=1 {return Err(rusqlite::Error::InvalidQuery);}
         tx.commit()?;
         Ok(true)
     }
