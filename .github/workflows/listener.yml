@@ -112,4 +112,10 @@ jobs:
           z3 -smt2 conformance/formal/runtime_seal.smt2 > /tmp/atto-runtime-seal.txt
           cat /tmp/atto-runtime-seal.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-runtime-seal.txt").read_text().split() == ["unsat"]*6 + ["sat"]*5'
+      - run: TMPDIR=/dev/shm python3 conformance/formal/freshness.py
+      - name: Verify trusted anchor startup reservation
+        run: |
+          z3 -smt2 conformance/formal/freshness.smt2 > /tmp/atto-freshness.txt
+          cat /tmp/atto-freshness.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-freshness.txt").read_text().split() == ["unsat"]*8 + ["sat"]*4'
       - run: cargo test --manifest-path reference/listener/Cargo.toml
