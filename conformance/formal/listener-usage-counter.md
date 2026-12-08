@@ -1,0 +1,3 @@
+# Transactional inbox usage
+
+Admission now reserves row and logical byte counts in a singleton counter, then inserts the message in the same immediate transaction. Duplicate admissions do not reserve again. Failed inserts roll back both changes. On open, the aggregate is recomputed for validation and to initialize older stores; counter drift fails closed. No deletion or payload mutation is supported. Quiesce old writers before migration. Per-admission accounting is constant-time (key lookup/insertion still depends on the index). Physical DB size, RSS, and reclaim remain separate. The bounded SQLite refinement checker tests SQL predicates, not Rust execution.
