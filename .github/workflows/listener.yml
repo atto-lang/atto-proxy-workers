@@ -166,4 +166,10 @@ jobs:
           cat /tmp/atto-dest-schema.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-dest-schema.txt").read_text().split() == ["unsat"]*7 + ["sat"]*3'
       - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_completion.py
+      - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_races.py
+      - name: Verify atomic writer completion
+        run: |
+          z3 -smt2 conformance/formal/atomic_writer_completion.smt2 > /tmp/atto-atomic-writer.txt
+          cat /tmp/atto-atomic-writer.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-atomic-writer.txt").read_text().split() == ["unsat"]*9 + ["sat"]*4'
       - run: cargo test --manifest-path reference/listener/Cargo.toml
