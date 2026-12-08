@@ -6,7 +6,7 @@ def extract(prefix):
     m=re.findall(r'"('+re.escape(prefix)+r'[^"]*)"',src)
     assert len(m)==1,(prefix,m)
     return m[0]
-SCHEMA="CREATE TABLE accepted(id TEXT NOT NULL,epoch INTEGER NOT NULL CHECK(epoch>0),fence INTEGER NOT NULL CHECK(fence>0),payload BLOB NOT NULL,PRIMARY KEY(id,epoch));"
+SCHEMA="CREATE TABLE accepted(id TEXT NOT NULL,epoch INTEGER NOT NULL CHECK(epoch>0),fence INTEGER NOT NULL CHECK(fence>0),payload BLOB NOT NULL,committed INTEGER NOT NULL DEFAULT 1 CHECK(committed IN (0,1)),PRIMARY KEY(id,epoch));"
 USAGE=extract("SELECT count(*),coalesce")
 LOOKUP=extract("SELECT fence,payload=?")
 UPDATE=extract("UPDATE accepted SET fence=")
@@ -25,7 +25,7 @@ def accept(db,k,e,f,p,a,cap,bc,mut=None):
     else:
         r,b=db.execute(USAGE).fetchone()
         if (r>=cap and mut!="count") or (b>bc-charge and mut!="bytes"):return False
-        db.execute(INSERT,(k,e,f,p))
+        db.execute(INSERT,(k,e,f,p,True))
     return True
 def model(rows,k,e,f,p,auth,cap,bc):
     out=dict(rows);charge=len(k.encode())+len(p)+16
@@ -47,7 +47,7 @@ def check():
             wanted=model(rows,k,e,f,p,auth,cap,bc)
             a_tag=tag(b"atto.listener.dlq.delivery.v1" if auth else b"atto.listener.dlq.receipt.v1",k,e,f,p)
             def actual(m=None):
-                db.execute("DELETE FROM accepted");db.executemany(INSERT,[(x,y,z,q) for (x,y),(z,q) in rows.items()])
+                db.execute("DELETE FROM accepted");db.executemany(INSERT,[(x,y,z,q,True) for (x,y),(z,q) in rows.items()])
                 ok=accept(db,k,e,f,p,a_tag,cap,bc,m)
                 return ok,{(x,y):(z,q) for x,y,z,q in db.execute("SELECT id,epoch,fence,payload FROM accepted")}
             assert actual()==wanted,(rows,k,e,f,p,auth,cap,bc)
