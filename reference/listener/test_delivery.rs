@@ -403,3 +403,57 @@ fn dlq_dispatch_fences_survive_reopen_and_disable_legacy_confirmation() -> Resul
     assert!(a.claim_dead_letter("b",21,5)?.is_some());
     Ok(())
 }
+
+#[test]
+fn normal_and_dlq_share_active_count_and_payload_budget() -> Result<()> {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("shared.db");
+    let mut a=Inbox::open_with_dispatch_budgets(&path,None,20,100,2,5)?;
+    assert!(a.admit("dead",b"xxx")?);
+    for now in 0..8 { assert!(a.claim("dead",now,1)?.is_some()); }
+    assert!(a.settle_exhausted("dead",8)?);
+    assert!(a.admit("normal",b"xxx")?);
+    assert!(a.admit("small",b"xx")?);
+    let (_,f,_)=a.claim_dead_letter("dead",8,10)?.unwrap();
+    assert!(a.claim("normal",8,10)?.is_none());
+    let (e,_)=a.claim("small",8,10)?.unwrap();
+    drop(a);
+    assert!(Inbox::open_with_dispatch_budgets(&path,None,20,100,2,6).is_err());
+    let mut a=Inbox::open_with_dispatch_budgets(&path,None,20,100,2,5)?;
+    assert!(a.claim("normal",9,10)?.is_none());
+    assert!(a.confirm_leased_dead_letter("dead",8,f,9)?);
+    assert!(a.claim("normal",9,10)?.is_some());
+    assert!(a.complete("small",e,9)?);
+    Ok(())
+}
+#[test]
+fn active_count_is_shared_even_with_zero_payload() -> Result<()> {
+    let mut a=Inbox::open_with_dispatch_budgets(":memory:",None,20,100,1,1)?;
+    assert!(a.admit("dead",b"")?);
+    for now in 0..8 { assert!(a.claim("dead",now,1)?.is_some()); }
+    assert!(a.settle_exhausted("dead",8)?);
+    assert!(a.admit("normal",b"")?);
+    let (e,_)=a.claim("normal",8,5)?.unwrap();
+    assert!(a.claim_dead_letter("dead",8,5)?.is_none());
+    assert!(a.complete("normal",e,9)?);
+    assert!(a.claim_dead_letter("dead",9,5)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn oversized_new_admission_and_impossible_legacy_migration_fail_closed() -> Result<()> {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("oversize.db");
+    let mut a=Inbox::open_with_dispatch_budgets(&path,None,10,100,2,3)?;
+    assert!(!a.admit("oversized",b"xxxx")?);
+    assert!(a.admit("fits",b"xxx")?);
+    assert!(a.admit("fits",b"xxx")?);
+    drop(a);
+    let db=rusqlite::Connection::open(&path)?;
+    db.execute_batch("DROP TABLE dispatch_byte_policy;")?;
+    drop(db);
+    assert!(Inbox::open_with_dispatch_budgets(&path,None,10,100,2,2).is_err());
+    let mut a=Inbox::open_with_dispatch_budgets(&path,None,10,100,2,3)?;
+    assert!(a.claim("fits",0,1)?.is_some());
+    Ok(())
+}

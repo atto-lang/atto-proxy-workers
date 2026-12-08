@@ -18,4 +18,5 @@ jobs:
       - run: python3 reference/listener/verify_dispatch_capacity.py
       - run: python3 reference/listener/verify_recovery.py
       - run: python3 reference/listener/verify_dlq_dispatch.py
+      - run: python3 reference/listener/verify_shared_dispatch.py
       - run: cargo test --manifest-path reference/listener/Cargo.toml
