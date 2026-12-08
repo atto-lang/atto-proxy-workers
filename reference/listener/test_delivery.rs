@@ -235,3 +235,51 @@ fn failed_insert_rolls_back_reserved_capacity() -> Result<()> {
     assert!(!a.admit("z", b"")?);
     Ok(())
 }
+
+#[test]
+fn retry_deadline_and_exhaustion_survive_reopen() -> Result<()> {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("retry.db");
+    let mut a=Inbox::open(&path)?;
+    assert!(a.admit("q",b"x")?);
+    let (e,_)=a.claim("q",0,10)?.unwrap();
+    assert!(a.fail("q",e,1,4)?);
+    assert!(!a.complete("q",e,1)?);
+    assert!(!a.renew("q",e,1,20)?);
+    drop(a);
+    let mut a=Inbox::open(&path)?;
+    assert!(a.claim("q",4,10)?.is_none());
+    for epoch in 2..=8 {
+        let now=5+(epoch-2)*2;
+        let (e,_)=a.claim("q",now,10)?.unwrap();
+        assert_eq!(e,epoch);
+        assert!(!a.fail("q",e-1,now,2)?);
+        assert!(a.fail("q",e,now,2)?);
+    }
+    drop(a);
+    let mut a=Inbox::open(&path)?;
+    assert!(a.claim("q",100,10)?.is_none());
+    assert_eq!(a.pending_dead_letter("q")?,Some((8,b"x".to_vec())));
+    assert!(!a.confirm_dead_letter("q",7)?);
+    assert!(a.confirm_dead_letter("q",8)?);
+    assert!(!a.confirm_dead_letter("q",8)?);
+    assert!(a.pending_dead_letter("q")?.is_none());
+    assert!(a.admit("q",b"x")?);
+    assert!(a.claim("q",101,10)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn exhausted_expiration_cannot_reclaim_or_complete() -> Result<()> {
+    let mut a=Inbox::open(":memory:")?;
+    assert!(a.admit("q",b"x")?);
+    for now in 0..8 {
+        assert_eq!(a.claim("q",now,1)?.unwrap().0,now+1);
+    }
+    assert!(!a.settle_exhausted("q",7)?);
+    assert!(a.claim("q",8,1)?.is_none());
+    assert!(!a.complete("q",8,8)?);
+    assert!(a.settle_exhausted("q",8)?);
+    assert_eq!(a.pending_dead_letter("q")?,Some((8,b"x".to_vec())));
+    Ok(())
+}
