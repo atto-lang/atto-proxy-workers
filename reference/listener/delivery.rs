@@ -142,13 +142,15 @@ impl Inbox {
         if stored_active != max_active || stored_active_bytes != max_active_bytes || active>max_active || active_bytes>max_active_bytes {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        let scheduler_exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch_scheduler')",[],|r|r.get(0))?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS dispatch_scheduler (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             cursor TEXT NOT NULL DEFAULT '',
             reserved_id TEXT,
             reserved_kind INTEGER,
             CHECK((reserved_id IS NULL AND reserved_kind IS NULL) OR (reserved_id IS NOT NULL AND reserved_kind IS NOT NULL AND reserved_kind IN (0,2)))
-        ); INSERT OR IGNORE INTO dispatch_scheduler(singleton) VALUES(1);")?;
+        );")?;
+        if !scheduler_exists {tx.execute("INSERT INTO dispatch_scheduler(singleton) VALUES(1)",[])?;}
         let pending=Self::reservation(&tx)?;
         if let Some((key,kind))=pending {
             let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE id=? AND done=? AND ((done=0 AND deadline=0 AND epoch<8 AND next_eligible<=?) OR (done=2 AND dlq_deadline<=? AND dlq_fence<9223372036854775807)))",params![key,kind,tick,tick],|r|r.get(0))?;
@@ -180,6 +182,14 @@ impl Inbox {
         Ok(true)
     }
 
+    fn issue_normal(tx:&rusqlite::Transaction<'_>,key:&str,now:i64,deadline:i64)->Result<Option<(i64,Vec<u8>)>> {
+        tx.query_row("UPDATE inbox SET epoch=epoch+1, deadline=? WHERE id=? AND done=0 AND deadline<=? AND next_eligible<=? AND epoch<8 RETURNING epoch,payload",params![deadline,key,now,now],|r|Ok((r.get(0)?,r.get(1)?))).optional()
+    }
+
+    fn issue_dlq(tx:&rusqlite::Transaction<'_>,key:&str,now:i64,deadline:i64)->Result<Option<(i64,i64,Vec<u8>)>> {
+        tx.query_row("UPDATE inbox SET dlq_fence=dlq_fence+1,dlq_deadline=? WHERE id=? AND done=2 AND dlq_deadline<=? AND dlq_fence<9223372036854775807 RETURNING epoch,dlq_fence,payload",params![deadline,key,now],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()
+    }
+
     fn reservation(tx:&rusqlite::Transaction<'_>) -> Result<Option<(String,i64)>> {
         let pair:(Option<String>,Option<i64>)=tx.query_row("SELECT reserved_id,reserved_kind FROM dispatch_scheduler WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         match pair { (None,None)=>Ok(None), (Some(k),Some(kind @ (0|2)))=>Ok(Some((k,kind))), _=>Err(rusqlite::Error::InvalidQuery) }
@@ -206,10 +216,10 @@ impl Inbox {
         let Some((key,kind))=chosen else {tx.commit()?;return Ok(None);};
         if !Self::can_dispatch(&tx,&key,now)? {tx.commit()?;return Ok(None);}
         let result=if kind==0 {
-            let (epoch,payload)=tx.query_row("update inbox SET epoch=epoch+1, deadline=? WHERE id=? AND done=0 AND deadline=0 AND next_eligible<=? AND epoch<8 RETURNING epoch,payload",params![deadline,key,now],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let (epoch,payload)=Self::issue_normal(&tx,&key,now,deadline)?.ok_or(rusqlite::Error::InvalidQuery)?;
             ScheduledClaim::Normal{key:key.clone(),epoch,payload}
         } else {
-            let (epoch,fence,payload)=tx.query_row("update inbox SET dlq_fence=dlq_fence+1,dlq_deadline=? WHERE id=? AND done=2 AND dlq_deadline<=? AND dlq_fence<9223372036854775807 RETURNING epoch,dlq_fence,payload",params![deadline,key,now],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            let (epoch,fence,payload)=Self::issue_dlq(&tx,&key,now,deadline)?.ok_or(rusqlite::Error::InvalidQuery)?;
             ScheduledClaim::DeadLetter{key:key.clone(),epoch,fence,payload}
         };
         if tx.execute("UPDATE dispatch_scheduler SET cursor=?,reserved_id=NULL,reserved_kind=NULL WHERE singleton=1 AND reserved_id=? AND reserved_kind=?",params![key,key,kind])?!=1 {return Err(rusqlite::Error::InvalidQuery);}
@@ -247,7 +257,7 @@ impl Inbox {
             tx.commit()?;
             return Ok(None);
         }
-        let row = tx.query_row("UPDATE inbox SET epoch=epoch+1, deadline=? WHERE id=? AND done=0 AND deadline<=? AND next_eligible<=? AND epoch<8 RETURNING epoch,payload", params![deadline,key,now,now], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let row = Self::issue_normal(&tx,key,now,deadline)?;
         tx.commit()?;
         Ok(row)
     }
@@ -337,7 +347,7 @@ impl Inbox {
         if !Self::observe(&tx,now)? { return Ok(None); }
         if Self::reservation(&tx)?.is_some() {tx.commit()?;return Ok(None);}
         if !Self::can_dispatch(&tx,key,now)? { tx.commit()?; return Ok(None); }
-        let row=tx.query_row("UPDATE inbox SET dlq_fence=dlq_fence+1,dlq_deadline=? WHERE id=? AND done=2 AND dlq_deadline<=? AND dlq_fence<9223372036854775807 RETURNING epoch,dlq_fence,payload",params![deadline,key,now],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let row=Self::issue_dlq(&tx,key,now,deadline)?;
         tx.commit()?;
         Ok(row)
     }
