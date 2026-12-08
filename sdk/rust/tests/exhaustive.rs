@@ -7,7 +7,7 @@ use atto_proxy::host::*;
   for _ in 0..DEPTH {
    let op=trace%7; trace/=7;
    match op {
-    0=>{let got=h.send(a,Message{request:Some(1),bytes:vec![1]});let expected=if state!=State::Fresh{Err(Error::Duplicate)}else if !live{Err(Error::Stale)}else{state=State::Queued;Ok(())};assert_eq!(got,expected);}
+    0=>{let got=h.send(a,Message{request:Some(1),bytes:vec![1]});let expected=if !live{Err(Error::Stale)}else if state!=State::Fresh{Err(Error::Duplicate)}else{state=State::Queued;Ok(())};assert_eq!(got,expected);}
     1=>{let got=h.receive(a);if !live{assert_eq!(got,Err(Error::Stale));}else if state==State::Queued{assert_eq!(got.unwrap().unwrap().request,Some(1));state=State::Running;}else{assert_eq!(got.unwrap(),None);}}
     2=>{let expected=if !live{Err(Error::Stale)}else if state==State::Running{state=State::Terminal;Ok(())}else if state==State::Queued{Err(Error::NotRunning)}else{Err(Error::Missing)};assert_eq!(h.complete(a,1),expected);}
     3=>{let expected=if !live{Err(Error::Stale)}else if matches!(state,State::Queued|State::Running){state=State::Terminal;Ok(())}else{Err(Error::Missing)};assert_eq!(h.cancel(a,1),expected);}
