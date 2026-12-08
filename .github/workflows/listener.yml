@@ -8,4 +8,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: git rev-parse HEAD HEAD^{tree}
+      - run: python3 reference/listener/verify_delivery.py
       - run: cargo test --manifest-path reference/listener/Cargo.toml
