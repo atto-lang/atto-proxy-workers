@@ -117,3 +117,44 @@ fn concurrent_claim_has_one_winner() -> Result<()> {
     assert_eq!(winners,1);
     Ok(())
 }
+
+#[test]
+fn retained_capacity_survives_reopen_and_counts_tombstones() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bounded.db");
+    let mut a = Inbox::open_with_capacity(&path, None, 1)?;
+    let mut b = Inbox::open_with_capacity(&path, None, 1)?;
+    assert!(a.admit("a", b"x")?);
+    assert!(b.admit("a", b"x")?);
+    assert!(!b.admit("a", b"y")?);
+    assert!(!b.admit("b", b"x")?);
+    let (e, _) = a.claim("a", 0, 10)?.unwrap();
+    assert!(a.complete("a", e, 1)?);
+    assert!(!b.admit("b", b"x")?);
+    drop(a); drop(b);
+    assert!(Inbox::open_with_capacity(&path, None, 2).is_err());
+    let mut c = Inbox::open_with_capacity(&path, None, 1)?;
+    assert!(c.admit("a", b"x")?);
+    assert!(!c.admit("b", b"x")?);
+    Ok(())
+}
+
+#[test]
+fn invalid_capacity_and_racing_admission() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("race.db");
+    assert!(Inbox::open_with_capacity(&path, None, 0).is_err());
+    drop(Inbox::open_with_capacity(&path, None, 1)?);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let handles: Vec<_> = ["a","b"].into_iter().map(|key| {
+        let path = path.clone();
+        let barrier = barrier.clone();
+        std::thread::spawn(move || {
+            let mut db = Inbox::open_with_capacity(path, None, 1).unwrap();
+            barrier.wait();
+            db.admit(key, b"x").unwrap()
+        })
+    }).collect();
+    assert_eq!(handles.into_iter().map(|h| h.join().unwrap() as usize).sum::<usize>(),1);
+    Ok(())
+}
