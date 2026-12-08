@@ -124,4 +124,10 @@ jobs:
           z3 -smt2 conformance/formal/shared_anchor.smt2 > /tmp/atto-shared-anchor.txt
           cat /tmp/atto-shared-anchor.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-shared-anchor.txt").read_text().split() == ["unsat"]*8 + ["sat"]*3'
+      - run: TMPDIR=/dev/shm python3 conformance/formal/anchor_v2.py
+      - name: Verify fail-closed anchor schema migration
+        run: |
+          z3 -smt2 conformance/formal/anchor_v2.smt2 > /tmp/atto-anchor-v2.txt
+          cat /tmp/atto-anchor-v2.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-anchor-v2.txt").read_text().split() == ["unsat"]*8 + ["sat"]*3'
       - run: cargo test --manifest-path reference/listener/Cargo.toml
