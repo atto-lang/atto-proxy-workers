@@ -34,4 +34,71 @@ def main():
                 checks+=1
     assert all(controls),controls
     print(f"{checks} comparisons; mutant divergences {controls}")
-if __name__=="__main__":main()
+def transactional_checks():
+    import os,tempfile,threading
+    claim=extract("UPDATE inbox SET epoch")
+    claim_dlq=extract("UPDATE inbox SET dlq_fence")
+    def setup(path,mode,n):
+        db=sqlite3.connect(path,isolation_level=None)
+        db.execute("PRAGMA journal_mode="+mode)
+        db.execute("CREATE TABLE inbox(id TEXT PRIMARY KEY,done INTEGER,deadline INTEGER,dlq_deadline INTEGER,payload BLOB,epoch INTEGER DEFAULT 0,next_eligible INTEGER DEFAULT 0,dlq_fence INTEGER DEFAULT 0)")
+        db.executemany("INSERT INTO inbox(id,done,deadline,dlq_deadline,payload,epoch) VALUES(?,?,0,0,?,?)",[("a",0,b"x"*n,0),("b",2,b"x"*n,8)])
+        db.close()
+    def stats(db):
+        return db.execute(normal,(0,)).fetchone()[0]+db.execute(dlq,(0,)).fetchone()[0],db.execute(usage,(0,0)).fetchone()[0]
+    def issue(db,k):
+        return db.execute(claim if k=="a" else claim_dlq,(5,k,0,0) if k=="a" else (5,k,0)).fetchone() is not None
+    def verify(path,want):
+        db=sqlite3.connect(path)
+        assert stats(db)==want
+        assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
+        db.close()
+    with tempfile.TemporaryDirectory() as tmp:
+        # Fork before creating threads.
+        for mode,k,commit in itertools.product(("DELETE","WAL"),("a","b"),(False,True)):
+            path=str(Path(tmp)/f"{mode}-{k}-{commit}")
+            setup(path,mode,3)
+            pid=os.fork()
+            if pid==0:
+                db=sqlite3.connect(path,isolation_level=None)
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("BEGIN IMMEDIATE")
+                assert issue(db,k)
+                if commit: db.execute("COMMIT")
+                os._exit(73)
+            _,status=os.waitpid(pid,0)
+            assert os.waitstatus_to_exitcode(status)==73
+            verify(path,(int(commit),3*int(commit)))
+            print("crash",mode,k,commit,"PASS")
+        for mode,case in itertools.product(("DELETE","WAL"),("count","bytes","both-fit")):
+            n,cap,bc={"count":(0,1,1),"bytes":(3,2,5),"both-fit":(2,2,4)}[case]
+            path=str(Path(tmp)/f"{mode}-{case}")
+            setup(path,mode,n)
+            barrier=threading.Barrier(2)
+            results=[]
+            errors=[]
+            def worker(k):
+                try:
+                    db=sqlite3.connect(path,isolation_level=None,timeout=5)
+                    barrier.wait(timeout=5)
+                    db.execute("BEGIN IMMEDIATE")
+                    count,used=stats(db)
+                    incoming=db.execute(payload,(k,)).fetchone()[0]
+                    got=count<cap and incoming<=bc and used<=bc-incoming and issue(db,k)
+                    db.execute("COMMIT")
+                    db.close()
+                    results.append(got)
+                except Exception as err:
+                    errors.append(err)
+            workers=[threading.Thread(target=worker,args=(k,),daemon=True) for k in ("a","b")]
+            for thread in workers: thread.start()
+            for thread in workers: thread.join(10)
+            assert not errors and len(results)==2,errors
+            expected=2 if case=="both-fit" else 1
+            assert sum(results)==expected
+            verify(path,(expected,expected*n))
+            print("race",mode,case,"PASS")
+
+if __name__=="__main__":
+    main()
+    transactional_checks()
