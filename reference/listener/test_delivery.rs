@@ -803,3 +803,36 @@ fn retirement_acknowledgement_is_monotonic_and_restart_safe()->Result<()>{
     assert_eq!(a.retirement_progress()?,Some((2,2,2)));
     Ok(())
 }
+
+#[test]
+fn retirement_window_backpressures_until_acknowledgement()->Result<()>{
+    use atto_listener_reference::Destination;
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("window.db");
+    let source=[83;32];let dest=[68;32];let secret=[7;32];
+    let mut a=Inbox::open_with_capacity(&path,None,2)?;
+    let mut b=Destination::open(":memory:",source,dest,&secret,2,100)?;
+    assert!(a.require_authenticated_receipts(source,dest,&secret)?);
+    assert!(a.enable_sequential_admission()?);assert!(b.enable_sequential_retirement()?);
+    for seq in 1i64..=257 {
+        assert!(a.admit_sequenced(seq,b"x",0)?);
+        let key=format!("seq:{seq:019}");
+        let (epoch,_)=a.claim(&key,seq,1)?.unwrap();
+        assert!(a.complete(&key,epoch,seq)?);
+        if seq<=256 {assert!(a.retire_prefix(seq,&secret)?.is_some());}
+    }
+    assert_eq!(a.retirement_progress()?,Some((257,256,0)));
+    assert!(a.retire_prefix(257,&secret)?.is_none());
+    let grant=a.retire_prefix(256,&secret)?.unwrap();
+    drop(a);
+    let mut a=Inbox::open_with_capacity(&path,None,2)?;
+    assert!(a.retire_prefix(257,&secret)?.is_none());
+    assert_eq!(a.retire_prefix(256,&secret)?,Some(grant));
+    assert!(!a.acknowledge_retirement(256,&secret,&grant)?);
+    assert!(b.apply_retirement(256,&secret,&grant)?);
+    let (floor,tag)=b.retirement_acknowledgement(&secret)?.unwrap();
+    assert!(a.acknowledge_retirement(floor,&secret,&tag)?);
+    assert!(a.retire_prefix(257,&secret)?.is_some());
+    assert_eq!(a.retirement_progress()?,Some((257,257,256)));
+    Ok(())
+}
