@@ -64,6 +64,15 @@ impl Inbox {
         let stored_bytes: i64 = tx.query_row("SELECT max_bytes FROM inbox_byte_policy WHERE singleton=1", [], |r| r.get(0))?;
         let used: i64 = tx.query_row("SELECT coalesce(sum(length(CAST(id AS BLOB))+length(payload)),0) FROM inbox", [], |r| r.get(0))?;
         if stored_bytes != max_bytes || used > max_bytes { return Err(rusqlite::Error::InvalidQuery); }
+        // Offline migration: validate accounting once at open. Never repair drift silently.
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS inbox_usage (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            rows_used INTEGER NOT NULL CHECK(typeof(rows_used)='integer' AND rows_used>=0),
+            bytes_used INTEGER NOT NULL CHECK(typeof(bytes_used)='integer' AND bytes_used>=0)
+        );")?;
+        tx.execute("INSERT OR IGNORE INTO inbox_usage VALUES (1,?,?)", params![count,used])?;
+        let accounted: (i64,i64) = tx.query_row("SELECT rows_used,bytes_used FROM inbox_usage WHERE singleton=1", [], |r| Ok((r.get(0)?,r.get(1)?)))?;
+        if accounted != (count,used) { return Err(rusqlite::Error::InvalidQuery); }
         tx.commit()?;
         Ok(Self(db))
     }
@@ -80,14 +89,11 @@ impl Inbox {
             tx.commit()?;
             return Ok(same);
         }
-        let used: i64 = tx.query_row("SELECT coalesce(sum(length(CAST(id AS BLOB))+length(payload)),0) FROM inbox", [], |r| r.get(0))?;
-        if used > limit - incoming { return Ok(false); }
-        let available: bool = tx.query_row("SELECT (SELECT count(*) FROM inbox) < max_rows FROM inbox_policy WHERE singleton=1", [], |r| r.get(0))?;
-        if !available { return Ok(false); }
-        tx.execute("INSERT OR IGNORE INTO inbox(id,payload) VALUES (?,?)", params![key,payload])?;
-        let same: bool = tx.query_row("SELECT payload=? FROM inbox WHERE id=?", params![payload,key], |r| r.get(0))?;
+        // Reserve exactly once, in the same immediate transaction as insertion.
+        if tx.execute("UPDATE inbox_usage SET rows_used=rows_used+1, bytes_used=bytes_used+? WHERE singleton=1 AND rows_used < (SELECT max_rows FROM inbox_policy WHERE singleton=1) AND bytes_used <= (SELECT max_bytes FROM inbox_byte_policy WHERE singleton=1)-?", params![incoming,incoming])? != 1 { return Ok(false); }
+        tx.execute("INSERT INTO inbox(id,payload) VALUES (?,?)", params![key,payload])?;
         tx.commit()?;
-        Ok(same)
+        Ok(true)
     }
 
     // Serialize clock observations with lease changes, including across reopen.
