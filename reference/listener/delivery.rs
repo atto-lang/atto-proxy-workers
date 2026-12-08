@@ -4,6 +4,12 @@ use std::time::Duration;
 
 pub struct Inbox(Connection);
 
+#[derive(Debug,PartialEq,Eq)]
+pub enum ScheduledClaim {
+    Normal { key:String, epoch:i64, payload:Vec<u8> },
+    DeadLetter { key:String, epoch:i64, fence:i64, payload:Vec<u8> },
+}
+
 impl Inbox {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_inner(path, None, 65_536, 67_108_864, 1_024, 67_108_864)
@@ -136,6 +142,18 @@ impl Inbox {
         if stored_active != max_active || stored_active_bytes != max_active_bytes || active>max_active || active_bytes>max_active_bytes {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS dispatch_scheduler (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            cursor TEXT NOT NULL DEFAULT '',
+            reserved_id TEXT,
+            reserved_kind INTEGER,
+            CHECK((reserved_id IS NULL AND reserved_kind IS NULL) OR (reserved_id IS NOT NULL AND reserved_kind IS NOT NULL AND reserved_kind IN (0,2)))
+        ); INSERT OR IGNORE INTO dispatch_scheduler(singleton) VALUES(1);")?;
+        let pending=Self::reservation(&tx)?;
+        if let Some((key,kind))=pending {
+            let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE id=? AND done=? AND ((done=0 AND deadline=0 AND epoch<8 AND next_eligible<=?) OR (done=2 AND dlq_deadline<=? AND dlq_fence<9223372036854775807)))",params![key,kind,tick,tick],|r|r.get(0))?;
+            if !valid { return Err(rusqlite::Error::InvalidQuery); }
+        }
         tx.commit()?;
         Ok(Self(db))
     }
@@ -162,6 +180,43 @@ impl Inbox {
         Ok(true)
     }
 
+    fn reservation(tx:&rusqlite::Transaction<'_>) -> Result<Option<(String,i64)>> {
+        let pair:(Option<String>,Option<i64>)=tx.query_row("SELECT reserved_id,reserved_kind FROM dispatch_scheduler WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        match pair { (None,None)=>Ok(None), (Some(k),Some(kind @ (0|2)))=>Ok(Some((k,kind))), _=>Err(rusqlite::Error::InvalidQuery) }
+    }
+
+    /// Strict round-robin by durable message key. Reserve even when count or bytes
+    /// are exhausted, and retain that reservation until its claim commits.
+    /// Both targeted APIs must respect it; no new lease extensions during drain.
+    pub fn claim_scheduled(&mut self,now:i64,ttl:i64)->Result<Option<ScheduledClaim>> {
+        let Some(deadline)=now.checked_add(ttl).filter(|_|now>=0&&ttl>0) else {return Ok(None);};
+        let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !Self::observe(&tx,now)? {return Ok(None);}
+        let chosen=match Self::reservation(&tx)? {
+            Some(pair)=>Some(pair),
+            None=>{
+                let cursor:String=tx.query_row("SELECT cursor FROM dispatch_scheduler WHERE singleton=1",[],|r|r.get(0))?;
+                let pair:Option<(String,i64)>=tx.query_row("SELECT id,done FROM inbox WHERE (done=0 AND deadline=0 AND next_eligible<=? AND epoch<8) OR (done=2 AND dlq_deadline<=? AND dlq_fence<9223372036854775807) ORDER BY CASE WHEN id>? THEN 0 ELSE 1 END,id LIMIT 1",params![now,now,cursor],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+                if let Some((ref k,kind))=pair {
+                    if tx.execute("UPDATE dispatch_scheduler SET reserved_id=?,reserved_kind=? WHERE singleton=1 AND reserved_id IS NULL",params![k,kind])?!=1 {return Err(rusqlite::Error::InvalidQuery);}
+                }
+                pair
+            }
+        };
+        let Some((key,kind))=chosen else {tx.commit()?;return Ok(None);};
+        if !Self::can_dispatch(&tx,&key,now)? {tx.commit()?;return Ok(None);}
+        let result=if kind==0 {
+            let (epoch,payload)=tx.query_row("update inbox SET epoch=epoch+1, deadline=? WHERE id=? AND done=0 AND deadline=0 AND next_eligible<=? AND epoch<8 RETURNING epoch,payload",params![deadline,key,now],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            ScheduledClaim::Normal{key:key.clone(),epoch,payload}
+        } else {
+            let (epoch,fence,payload)=tx.query_row("update inbox SET dlq_fence=dlq_fence+1,dlq_deadline=? WHERE id=? AND done=2 AND dlq_deadline<=? AND dlq_fence<9223372036854775807 RETURNING epoch,dlq_fence,payload",params![deadline,key,now],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            ScheduledClaim::DeadLetter{key:key.clone(),epoch,fence,payload}
+        };
+        if tx.execute("UPDATE dispatch_scheduler SET cursor=?,reserved_id=NULL,reserved_kind=NULL WHERE singleton=1 AND reserved_id=? AND reserved_kind=?",params![key,key,kind])?!=1 {return Err(rusqlite::Error::InvalidQuery);}
+        tx.commit()?;
+        Ok(Some(result))
+    }
+
     // Serialize clock observations with lease changes, including across reopen.
     fn observe(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<bool> {
         Ok(tx.execute("UPDATE coordinator_clock SET tick=? WHERE singleton=1 AND tick<=?", params![now,now])? == 1)
@@ -182,6 +237,7 @@ impl Inbox {
         let Some(deadline) = now.checked_add(ttl).filter(|_| now >= 0 && ttl > 0) else { return Ok(None); };
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !Self::observe(&tx, now)? { return Ok(None); }
+        if Self::reservation(&tx)?.is_some() {tx.commit()?;return Ok(None);}
         if require_recovery && tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE id=? AND done=0 AND deadline>0)", [key], |r| r.get::<_,bool>(0))? {
             tx.commit()?;
             return Ok(None);
@@ -202,6 +258,7 @@ impl Inbox {
         let Some(deadline) = now.checked_add(ttl).filter(|_| now >= 0 && ttl > 0) else { return Ok(false); };
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !Self::observe(&tx, now)? { return Ok(false); }
+        if Self::reservation(&tx)?.is_some() {tx.commit()?;return Ok(false);}
         let n = tx.execute("UPDATE inbox SET deadline=? WHERE id=? AND epoch=? AND done=0 AND deadline>? AND deadline<?", params![deadline,key,epoch,now,deadline])?;
         tx.commit()?;
         Ok(n == 1)
@@ -263,6 +320,8 @@ impl Inbox {
     pub fn confirm_dead_letter(&mut self, key: &str, epoch: i64) -> Result<bool> {
         if epoch <= 0 { return Ok(false); }
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // A reserved pending intent cannot disappear through the legacy API.
+        if Self::reservation(&tx)?.is_some_and(|(k,kind)|k==key&&kind==2) {return Ok(false);}
         // Once leased dispatch has started, legacy confirmation cannot bypass its fence.
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE id=? AND dlq_fence>0)", [key], |r| r.get::<_,bool>(0))? { return Ok(false); }
         let n = tx.execute("UPDATE inbox SET done=3 WHERE id=? AND epoch=? AND done=2", params![key,epoch])?;
@@ -276,6 +335,7 @@ impl Inbox {
         let Some(deadline) = now.checked_add(ttl).filter(|_| now>=0 && ttl>0) else { return Ok(None); };
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !Self::observe(&tx,now)? { return Ok(None); }
+        if Self::reservation(&tx)?.is_some() {tx.commit()?;return Ok(None);}
         if !Self::can_dispatch(&tx,key,now)? { tx.commit()?; return Ok(None); }
         let row=tx.query_row("UPDATE inbox SET dlq_fence=dlq_fence+1,dlq_deadline=? WHERE id=? AND done=2 AND dlq_deadline<=? AND dlq_fence<9223372036854775807 RETURNING epoch,dlq_fence,payload",params![deadline,key,now],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         tx.commit()?;
