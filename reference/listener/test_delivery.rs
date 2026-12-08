@@ -500,3 +500,75 @@ fn scheduled_dlq_reservation_blocks_legacy_confirm_and_survives_reopen() -> Resu
     assert!(a.confirm_leased_dead_letter("z",8,1,13)?);
     Ok(())
 }
+
+#[test]
+fn subscription_quota_is_durable_and_identity_bound() -> Result<()> {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("scoped.db");
+    let mut a=Inbox::open_with_subscription_limit(&path,None,20,1000,2,1)?;
+    assert!(a.admit_in_subscription("a",b"x",1)?);
+    assert!(a.admit_in_subscription("b",b"x",1)?);
+    assert!(a.admit_in_subscription("c",b"x",2)?);
+    assert!(a.admit_in_subscription("d",b"x",3)?);
+    assert!(!a.admit_in_subscription("a",b"x",2)?);
+    assert!(!a.admit("a",b"x")?);
+    assert!(a.admit_in_subscription("a",b"x",1)?);
+    assert!(!a.admit_in_subscription("bad",b"x",-1)?);
+    let e=a.claim("a",0,10)?.unwrap().0;
+    assert!(a.claim("b",1,10)?.is_none());
+    let c=a.claim("c",1,10)?.unwrap().0;
+    assert!(a.claim("d",1,10)?.is_none());
+    assert!(a.fail("a",e,2,2)?);
+    assert!(a.claim("b",2,10)?.is_some());
+    assert!(a.complete("c",c,2)?);
+    drop(a);
+    assert!(Inbox::open_with_subscription_limit(&path,None,20,1000,2,2).is_err());
+    let mut b=Inbox::open_with_subscription_limit(&path,None,20,1000,2,1)?;
+    assert!(b.claim("a",4,10)?.is_none());
+    assert!(b.claim("d",4,10)?.is_some());
+    assert!(b.claim("a",12,10)?.is_some());
+    Ok(())
+}
+#[test]
+fn subscription_quota_serializes_independent_coordinators() -> Result<()> {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("subrace.db");
+    let mut a=Inbox::open_with_subscription_limit(&path,None,20,1000,3,1)?;
+    let keys=[("a",1),("b",1),("c",2),("d",2)];
+    for (k,s) in keys { assert!(a.admit_in_subscription(k,b"x",s)?); }
+    drop(a);
+    let barrier=std::sync::Arc::new(std::sync::Barrier::new(4));
+    let handles: Vec<_>=keys.into_iter().map(|(k,s)| {
+        let p=path.clone(); let g=barrier.clone();
+        std::thread::spawn(move || {
+            let mut a=Inbox::open_with_subscription_limit(p,None,20,1000,3,1).unwrap();
+            g.wait(); (s,a.claim(k,0,10).unwrap().is_some())
+        })
+    }).collect();
+    let outcomes:Vec<_>=handles.into_iter().map(|h|h.join().unwrap()).collect();
+    for s in [1,2] { assert_eq!(outcomes.iter().filter(|(g,ok)|*g==s&&*ok).count(),1); }
+    Ok(())
+}
+
+#[test]
+fn shared_subscription_quota_covers_dlq_targeted_and_scheduled_claims() -> Result<()> {
+    use atto_listener_reference::ScheduledClaim;
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("shared-scope.db");
+    let mut a=Inbox::open_with_subscription_budgets(&path,None,20,100,3,10,1)?;
+    assert!(a.admit_in_subscription("a-dead",b"x",1)?);
+    for now in 0..8 { assert!(a.claim("a-dead",now,1)?.is_some()); }
+    assert!(a.settle_exhausted("a-dead",8)?);
+    assert!(a.admit_in_subscription("b-normal",b"x",1)?);
+    assert!(a.admit_in_subscription("c-other",b"x",2)?);
+    let (_,f,_)=a.claim_dead_letter("a-dead",8,5)?.unwrap();
+    assert!(a.claim("b-normal",8,5)?.is_none());
+    assert!(a.claim_recovered("b-normal",8,5)?.is_none());
+    assert!(a.claim("c-other",8,5)?.is_some());
+    assert!(a.claim_scheduled(8,5)?.is_none());
+    drop(a);
+    let mut a=Inbox::open_with_subscription_budgets(&path,None,20,100,3,10,1)?;
+    assert!(a.confirm_leased_dead_letter("a-dead",8,f,9)?);
+    assert!(matches!(a.claim_scheduled(9,5)?,Some(ScheduledClaim::Normal{key,..}) if key=="b-normal"));
+    Ok(())
+}
