@@ -10,7 +10,7 @@ def sql(prefix):
     assert len(matches) == 1, (prefix, matches)
     return matches[0]
 
-observe = sql("UPDATE coordinator_clock SET")
+observe = sql("UPDATE coordinator_clock SET tick=? WHERE")
 claim = sql("UPDATE inbox SET epoch")
 renew = sql("UPDATE inbox SET deadline")
 complete = sql("UPDATE inbox SET done")
