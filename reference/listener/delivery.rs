@@ -6,7 +6,7 @@ pub struct Inbox(Connection);
 
 impl Inbox {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_inner(path, None, 65_536, 67_108_864, 1_024)
+        Self::open_inner(path, None, 65_536, 67_108_864, 1_024, 1_024)
     }
 
     /// Offline migration only: caller must establish a trusted time floor
@@ -14,30 +14,37 @@ impl Inbox {
     /// Stop all old coordinators before migration. Do not derive it from a lease deadline.
     pub fn open_with_trusted_floor(path: impl AsRef<Path>, floor: i64) -> Result<Self> {
         if floor < 0 { return Err(rusqlite::Error::InvalidQuery); }
-        Self::open_inner(path, Some(floor), 65_536, 67_108_864, 1_024)
+        Self::open_inner(path, Some(floor), 65_536, 67_108_864, 1_024, 1_024)
     }
 
     /// Immutable persisted capacity includes completed tombstones.
     pub fn open_with_capacity(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64) -> Result<Self> {
-        Self::open_inner(path, floor, max_rows, 67_108_864, 1_024)
+        Self::open_inner(path, floor, max_rows, 67_108_864, 1_024, 1_024)
     }
 
     /// Bound retained UTF-8 key bytes plus payload bytes, including tombstones.
     pub fn open_with_limits(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64) -> Result<Self> {
-        Self::open_inner(path, floor, max_rows, max_bytes, 1_024)
+        Self::open_inner(path, floor, max_rows, max_bytes, 1_024, 1_024)
     }
 
     /// Persist a global limit on simultaneously live dispatch leases. Offline migration only.
     /// This bounds valid leases, not zombie workers or external side effects.
     pub fn open_with_dispatch_limit(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64) -> Result<Self> {
-        Self::open_inner(path, floor, max_rows, max_bytes, max_active)
+        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_active)
+    }
+
+    /// Uniform per-subscription cap in addition to the global cap.
+    /// Subscription 0 is reserved for legacy admission. IDs are assigned by a trusted host.
+    pub fn open_with_subscription_limit(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64, max_per_subscription: i64) -> Result<Self> {
+        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_per_subscription)
     }
 
     fn active_count(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<i64> {
         tx.query_row("SELECT count(*) FROM inbox WHERE done=0 AND deadline>?", [now], |r| r.get(0))
     }
 
-    fn open_inner(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64) -> Result<Self> {
+    fn open_inner(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64, max_per_subscription: i64) -> Result<Self> {
+        if max_per_subscription <= 0 || max_per_subscription > max_active { return Err(rusqlite::Error::InvalidQuery); }
         if max_active <= 0 { return Err(rusqlite::Error::InvalidQuery); }
         if max_bytes <= 0 { return Err(rusqlite::Error::InvalidQuery); }
         if max_rows <= 0 || floor.is_some_and(|v| v < 0) { return Err(rusqlite::Error::InvalidQuery); }
@@ -102,12 +109,32 @@ impl Inbox {
         if stored_active != max_active || Self::active_count(&tx, tick)? > max_active {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        // Offline migration: old rows belong to the reserved subscription 0.
+        let has_subscription: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('inbox') WHERE name='subscription')", [], |r| r.get(0))?;
+        if !has_subscription {
+            tx.execute_batch("ALTER TABLE inbox ADD COLUMN subscription INTEGER NOT NULL DEFAULT 0 CHECK(typeof(subscription)='integer' AND subscription>=0);")?;
+        }
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS subscription_policy (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), max_per_subscription INTEGER NOT NULL CHECK(typeof(max_per_subscription)='integer' AND max_per_subscription>0)
+        );
+        CREATE INDEX IF NOT EXISTS inbox_subscription_active ON inbox(subscription,done,deadline);")?;
+        tx.execute("INSERT OR IGNORE INTO subscription_policy VALUES (1,?)", [max_per_subscription])?;
+        let stored_subscription: i64 = tx.query_row("SELECT max_per_subscription FROM subscription_policy WHERE singleton=1", [], |r| r.get(0))?;
+        let over_limit: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE done=0 AND deadline>? GROUP BY subscription HAVING count(*)>?)", params![tick,max_per_subscription], |r| r.get(0))?;
+        if stored_subscription != max_per_subscription || over_limit { return Err(rusqlite::Error::InvalidQuery); }
         tx.commit()?;
         Ok(Self(db))
     }
 
     /// True only after durable admission; false indicates identity collision or capacity exhaustion.
     pub fn admit(&mut self, key: &str, payload: &[u8]) -> Result<bool> {
+        self.admit_in_subscription(key,payload,0)
+    }
+
+    /// Admission identity is globally unique and permanently bound to its subscription.
+    /// A caller cannot reassign a duplicate key to evade a quota.
+    pub fn admit_in_subscription(&mut self, key: &str, payload: &[u8], subscription: i64) -> Result<bool> {
+        if subscription < 0 { return Ok(false); }
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let incoming = key.len().checked_add(payload.len()).and_then(|n| i64::try_from(n).ok());
         let Some(incoming) = incoming else { return Ok(false); };
@@ -115,12 +142,14 @@ impl Inbox {
         if incoming > limit { return Ok(false); }
         let existing: Option<bool> = tx.query_row("SELECT payload=? FROM inbox WHERE id=?", params![payload,key], |r| r.get(0)).optional()?;
         if let Some(same) = existing {
+            let stored: i64 = tx.query_row("SELECT subscription FROM inbox WHERE id=?", [key], |r| r.get(0))?;
             tx.commit()?;
-            return Ok(same);
+            return Ok(same && stored == subscription);
         }
         // Reserve exactly once, in the same immediate transaction as insertion.
         if tx.execute("UPDATE inbox_usage SET rows_used=rows_used+1, bytes_used=bytes_used+? WHERE singleton=1 AND rows_used < (SELECT max_rows FROM inbox_policy WHERE singleton=1) AND bytes_used <= (SELECT max_bytes FROM inbox_byte_policy WHERE singleton=1)-?", params![incoming,incoming])? != 1 { return Ok(false); }
         tx.execute("INSERT INTO inbox(id,payload) VALUES (?,?)", params![key,payload])?;
+        tx.execute("UPDATE inbox SET subscription=? WHERE id=?", params![subscription,key])?;
         tx.commit()?;
         Ok(true)
     }
@@ -138,6 +167,12 @@ impl Inbox {
         let max_active: i64 = tx.query_row("SELECT max_active FROM dispatch_policy WHERE singleton=1", [], |r| r.get(0))?;
         if Self::active_count(&tx, now)? >= max_active {
             // Valid time observations persist even when capacity rejects admission.
+            tx.commit()?;
+            return Ok(None);
+        }
+        let max_per_subscription: i64 = tx.query_row("SELECT max_per_subscription FROM subscription_policy WHERE singleton=1", [], |r| r.get(0))?;
+        let scoped_active: i64 = tx.query_row("SELECT count(*) FROM inbox WHERE subscription=(SELECT subscription FROM inbox WHERE id=?) AND done=0 AND deadline>?", params![key,now], |r| r.get(0))?;
+        if scoped_active >= max_per_subscription {
             tx.commit()?;
             return Ok(None);
         }
