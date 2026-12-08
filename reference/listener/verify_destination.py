@@ -6,11 +6,11 @@ def extract(prefix):
     m=re.findall(r'"('+re.escape(prefix)+r'[^"]*)"',src)
     assert len(m)==1,(prefix,m)
     return m[0]
-SCHEMA="CREATE TABLE accepted(id TEXT NOT NULL,epoch INTEGER NOT NULL CHECK(epoch>0),fence INTEGER NOT NULL CHECK(fence>0),payload BLOB NOT NULL,committed INTEGER NOT NULL DEFAULT 1 CHECK(committed IN (0,1)),PRIMARY KEY(id,epoch));"
-USAGE=extract("SELECT count(*),coalesce")
+SCHEMA="CREATE TABLE accepted_v2(id TEXT NOT NULL,epoch INTEGER NOT NULL CHECK(epoch>0),fence INTEGER NOT NULL CHECK(fence>0),payload BLOB NOT NULL,committed INTEGER NOT NULL DEFAULT 1 CHECK(committed IN (0,1)),PRIMARY KEY(id,epoch));"
+USAGE=extract("SELECT count(*),coalesce(sum(length(CAST(id AS BLOB))+length(payload)+16),0) FROM accepted_v2")
 LOOKUP=extract("SELECT fence,payload=?")
-UPDATE=extract("UPDATE accepted SET fence=")
-INSERT=extract("INSERT INTO accepted(id")
+UPDATE=extract("UPDATE accepted_v2 SET fence=")
+INSERT=extract("INSERT INTO accepted_v2(id")
 KEY=bytes(range(32));SRC=b"S"*32;DEST=b"D"*32
 def tag(domain,k,e,f,p):
     b=k.encode()
@@ -47,9 +47,9 @@ def check():
             wanted=model(rows,k,e,f,p,auth,cap,bc)
             a_tag=tag(b"atto.listener.dlq.delivery.v1" if auth else b"atto.listener.dlq.receipt.v1",k,e,f,p)
             def actual(m=None):
-                db.execute("DELETE FROM accepted");db.executemany(INSERT,[(x,y,z,q,True) for (x,y),(z,q) in rows.items()])
+                db.execute("DELETE FROM accepted_v2");db.executemany(INSERT,[(x,y,z,q,True) for (x,y),(z,q) in rows.items()])
                 ok=accept(db,k,e,f,p,a_tag,cap,bc,m)
-                return ok,{(x,y):(z,q) for x,y,z,q in db.execute("SELECT id,epoch,fence,payload FROM accepted")}
+                return ok,{(x,y):(z,q) for x,y,z,q in db.execute("SELECT id,epoch,fence,payload FROM accepted_v2")}
             assert actual()==wanted,(rows,k,e,f,p,auth,cap,bc)
             total+=1
             for m in mutants:mutants[m]+=actual(m)!=wanted
@@ -72,7 +72,7 @@ def transactional():
                 os._exit(73)
             _,status=os.waitpid(pid,0);assert os.waitstatus_to_exitcode(status)==73
             db=sqlite3.connect(path);want=[(2,)] if commit else [(1,)] if phase=="advance" else []
-            assert db.execute("SELECT fence FROM accepted").fetchall()==want
+            assert db.execute("SELECT fence FROM accepted_v2").fetchall()==want
             assert db.execute("PRAGMA integrity_check").fetchone()==("ok",);db.close()
             print("crash PASS",mode,phase,commit)
         for mode,scenario in itertools.product(("DELETE","WAL"),("duplicate","conflict","count","bytes")):
@@ -87,6 +87,6 @@ def transactional():
             for t in th:t.start()
             for t in th:t.join(10)
             assert not errors and len(results)==2 and sum(results)==(2 if scenario=="duplicate" else 1),(errors,results)
-            db=sqlite3.connect(path);assert db.execute("SELECT count(*) FROM accepted").fetchone()==(1,);assert db.execute("PRAGMA integrity_check").fetchone()==("ok",);db.close()
+            db=sqlite3.connect(path);assert db.execute("SELECT count(*) FROM accepted_v2").fetchone()==(1,);assert db.execute("PRAGMA integrity_check").fetchone()==("ok",);db.close()
             print("race PASS",mode,scenario)
 if __name__=="__main__":check();transactional()

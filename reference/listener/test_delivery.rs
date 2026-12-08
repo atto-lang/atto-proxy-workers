@@ -633,7 +633,7 @@ fn durable_destination_deduplicates_retries_after_source_expiry()->Result<()> {
     assert!(sink.accept("q",8,f,&payload,&secret,&auth)?.is_none());
     assert!(inbox.confirm_authenticated_dead_letter("q",8,fresh,13,&secret,&tag2)?);
     let db=rusqlite::Connection::open(&dp)?;
-    assert_eq!(db.query_row("SELECT count(*) FROM accepted",[],|r|r.get::<_,i64>(0))?,1);
+    assert_eq!(db.query_row("SELECT count(*) FROM accepted_v2",[],|r|r.get::<_,i64>(0))?,1);
     Ok(())
 }
 
@@ -657,9 +657,15 @@ fn explicit_destination_fence_blocks_old_authorization_before_effect()->Result<(
     assert!(sink.install_fence("q",8,fresh,&p2,&secret,&a2)?);
     drop(sink);
     let db=rusqlite::Connection::open(&dp)?;
+    assert_eq!(db.query_row("SELECT committed FROM accepted_v2",[],|r|r.get::<_,i64>(0))?,0);
+    // Recreate the prior schema name while all destination handles are offline.
+    db.execute_batch("ALTER TABLE accepted_v2 RENAME TO accepted;")?;
     assert_eq!(db.query_row("SELECT committed FROM accepted",[],|r|r.get::<_,i64>(0))?,0);
-    drop(db);
     let mut sink=Destination::open(&dp,source,dest,&secret,1,20)?;
+    assert!(db.execute("UPDATE accepted SET committed=1",[]).is_err());
+    assert!(db.query_row("SELECT fence FROM accepted",[],|r|r.get::<_,i64>(0)).is_err());
+    assert_eq!(db.query_row("SELECT committed FROM accepted_v2",[],|r|r.get::<_,i64>(0))?,0);
+    drop(db);
     assert!(sink.accept("q",8,f,&payload,&secret,&auth)?.is_none());
     assert!(!sink.install_fence("q",8,f,&payload,&secret,&auth)?);
     let tag=sink.accept("q",8,fresh,&p2,&secret,&a2)?.unwrap();
@@ -667,7 +673,7 @@ fn explicit_destination_fence_blocks_old_authorization_before_effect()->Result<(
     assert_eq!(sink.accept("q",8,fresh,&p2,&secret,&a2)?,Some(tag));
     assert!(inbox.confirm_authenticated_dead_letter("q",8,fresh,13,&secret,&tag)?);
     let db=rusqlite::Connection::open(&dp)?;
-    assert_eq!(db.query_row("SELECT count(*) FROM accepted WHERE committed=1",[],|r|r.get::<_,i64>(0))?,1);
+    assert_eq!(db.query_row("SELECT count(*) FROM accepted_v2 WHERE committed=1",[],|r|r.get::<_,i64>(0))?,1);
     Ok(())
 }
 
@@ -922,5 +928,26 @@ fn gate_activation_revokes_preexisting_unchecked_handles()->Result<()> {
     assert!(current.confirm_authenticated_dead_letter(key,8,f,8,&secret,&tag)?);
     let db=rusqlite::Connection::open(&sp)?;db.execute("DELETE FROM checkpoint_open_gate",[])?;drop(db);
     assert!(current.source_checkpoint(&secret).is_err());
+    Ok(())
+}
+
+#[test]
+fn destination_schema_migration_preserves_legacy_effect_and_rejects_split_roster()->Result<()> {
+    use atto_listener_reference::Destination;
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("legacy");
+    let source=[83;32];let dest=[68;32];let secret=[7;32];
+    drop(Destination::open(&path,source,dest,&secret,2,40)?);
+    let db=rusqlite::Connection::open(&path)?;
+    db.execute_batch("DROP TABLE accepted_v2; CREATE TABLE accepted(id TEXT NOT NULL,epoch INTEGER NOT NULL CHECK(epoch>0),fence INTEGER NOT NULL CHECK(fence>0),payload BLOB NOT NULL,PRIMARY KEY(id,epoch)); INSERT INTO accepted VALUES('q',1,2,X'78'); UPDATE destination_usage SET rows_used=1,bytes_used=18;")?;
+    assert!(Destination::open(&path,source,dest,&[8;32],2,40).is_err());
+    assert_eq!(db.query_row("SELECT count(*) FROM accepted",[],|r|r.get::<_,i64>(0))?,1);
+    drop(Destination::open(&path,source,dest,&secret,2,40)?);
+    assert_eq!(db.query_row("SELECT committed FROM accepted_v2",[],|r|r.get::<_,i64>(0))?,1);
+    assert!(db.execute("DELETE FROM accepted",[]).is_err());
+    db.execute_batch("CREATE VIEW accepted AS SELECT * FROM accepted_v2;")?;
+    assert!(Destination::open(&path,source,dest,&secret,2,40).is_err());
+    db.execute_batch("DROP VIEW accepted;")?;
+    drop(Destination::open(&path,source,dest,&secret,2,40)?);
     Ok(())
 }

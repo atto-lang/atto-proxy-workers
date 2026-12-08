@@ -11,10 +11,11 @@ from pathlib import Path
 
 SCHEMA = "CREATE TABLE accepted(id TEXT NOT NULL,epoch INTEGER NOT NULL CHECK(epoch>0),fence INTEGER NOT NULL CHECK(fence>0),payload BLOB NOT NULL,PRIMARY KEY(id,epoch));"
 MIGRATE = "ALTER TABLE accepted ADD COLUMN committed INTEGER NOT NULL DEFAULT 1 CHECK(typeof(committed)='integer' AND committed IN (0,1));"
-LOOKUP = "SELECT fence,payload=? FROM accepted WHERE id=? AND epoch=?"
-ADVANCE = "UPDATE accepted SET fence=? WHERE id=? AND epoch=? AND fence<?"
-INSERT = "INSERT INTO accepted(id,epoch,fence,payload,committed) VALUES(?,?,?,?,?)"
-COMMIT = "UPDATE accepted SET committed=1 WHERE id=? AND epoch=? AND fence=? AND committed=0"
+RENAME = "ALTER TABLE accepted RENAME TO accepted_v2;"
+LOOKUP = "SELECT fence,payload=? FROM accepted_v2 WHERE id=? AND epoch=?"
+ADVANCE = "UPDATE accepted_v2 SET fence=? WHERE id=? AND epoch=? AND fence<?"
+INSERT = "INSERT INTO accepted_v2(id,epoch,fence,payload,committed) VALUES(?,?,?,?,?)"
+COMMIT = "UPDATE accepted_v2 SET committed=1 WHERE id=? AND epoch=? AND fence=? AND committed=0"
 
 
 def apply(db, op, fence, payload=b'x', mutant=None):
@@ -26,7 +27,7 @@ def apply(db, op, fence, payload=b'x', mutant=None):
         if fence > old:
             assert db.execute(ADVANCE, (fence, 'a', 1, fence)).rowcount == 1
             if mutant == 'clear':
-                db.execute('UPDATE accepted SET committed=0')
+                db.execute('UPDATE accepted_v2 SET committed=0')
     else:
         db.execute(INSERT, ('a', 1, fence, payload, int(op == 'accept')))
     if op == 'accept' or mutant == 'early':
@@ -45,7 +46,7 @@ def oracle(prior, op, fence, payload):
 
 
 def state(db):
-    return db.execute('SELECT fence,payload,committed FROM accepted').fetchone()
+    return db.execute('SELECT fence,payload,committed FROM accepted_v2').fetchone()
 
 
 def connect(path):
@@ -56,7 +57,7 @@ def connect(path):
 
 def verify():
     rust = Path(__file__).with_name('destination.rs').read_text()
-    for statement in (SCHEMA, MIGRATE, LOOKUP, ADVANCE, INSERT, COMMIT):
+    for statement in (SCHEMA, MIGRATE, RENAME, LOOKUP, ADVANCE, INSERT, COMMIT):
         assert statement in rust, statement
     initial = [None] + list(itertools.product((1, 2), (b'x', b'y'), (0, 1)))
     operations = list(itertools.product(('install', 'accept'), (1, 2, 3), (b'x', b'y')))
@@ -66,7 +67,7 @@ def verify():
             path = os.path.join(tmp, f'{cases}.sqlite')
             db = connect(path)
             assert db.execute('PRAGMA journal_mode='+mode).fetchone()[0].upper() == mode
-            db.execute(SCHEMA); db.execute(MIGRATE)
+            db.execute(SCHEMA); db.execute(MIGRATE); db.execute(RENAME)
             if prior is not None:
                 db.execute(INSERT, ('a', 1, *prior))
             db.close()
@@ -95,11 +96,11 @@ def verify():
                 assert state(db) == expected
             db.close(); cases += 1
     mutants = dict.fromkeys(('stale','clear','early'),0)
-    db = connect(':memory:'); db.execute(SCHEMA); db.execute(MIGRATE)
+    db = connect(':memory:'); db.execute(SCHEMA); db.execute(MIGRATE); db.execute(RENAME)
     for prior, (op,fence,payload) in itertools.product(initial, operations):
         want = oracle(prior,op,fence,payload)
         for m in mutants:
-            db.execute('DELETE FROM accepted')
+            db.execute('DELETE FROM accepted_v2')
             if prior is not None: db.execute(INSERT,('a',1,*prior))
             got = apply(db,op,fence,payload,m),state(db)
             mutants[m] += got != want

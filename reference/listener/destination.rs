@@ -22,16 +22,21 @@ impl Destination {
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch("PRAGMA synchronous=FULL;")?;
         let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let tables:i64=tx.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('destination_policy','accepted')",[],|r|r.get(0))?;
-        if tables==0 {
+        let roster:(i64,i64,i64,i64)=tx.query_row("SELECT count(*),coalesce(sum(name='destination_policy' AND type='table'),0),coalesce(sum(name='accepted' AND type='table'),0),coalesce(sum(name='accepted_v2' AND type='table'),0) FROM sqlite_master WHERE name COLLATE NOCASE IN ('destination_policy','accepted','accepted_v2')",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        if roster==(0,0,0,0) {
             tx.execute_batch("CREATE TABLE destination_policy(singleton INTEGER PRIMARY KEY CHECK(singleton=1),source BLOB NOT NULL,destination BLOB NOT NULL,commitment BLOB NOT NULL,max_rows INTEGER NOT NULL CHECK(max_rows>0),max_bytes INTEGER NOT NULL CHECK(max_bytes>0));
                 CREATE TABLE accepted(id TEXT NOT NULL,epoch INTEGER NOT NULL CHECK(epoch>0),fence INTEGER NOT NULL CHECK(fence>0),payload BLOB NOT NULL,PRIMARY KEY(id,epoch));")?;
             tx.execute("INSERT INTO destination_policy VALUES(1,?,?,?,?,?)",params![&source[..],&destination[..],&policy.commitment[..],max_rows,max_bytes])?;
-        } else if tables!=2 {return Err(rusqlite::Error::InvalidQuery);}
-        // Offline migration: all old accepted rows were already committed effects.
-        // Never run old destination binaries after opening this schema.
-        let has_committed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('accepted') WHERE name='committed')",[],|r|r.get(0))?;
-        if !has_committed {tx.execute_batch("ALTER TABLE accepted ADD COLUMN committed INTEGER NOT NULL DEFAULT 1 CHECK(typeof(committed)='integer' AND committed IN (0,1));")?;}
+        } else if roster!=(2,1,1,0) && roster!=(2,1,0,1) {return Err(rusqlite::Error::InvalidQuery);}
+        // Offline migration. Pre-committed-column rows were already committed.
+        // Remove the legacy table name atomically; old effect SQL must fail.
+        if roster!=(2,1,0,1) {
+            let has_committed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('accepted') WHERE name='committed')",[],|r|r.get(0))?;
+            if !has_committed {tx.execute_batch("ALTER TABLE accepted ADD COLUMN committed INTEGER NOT NULL DEFAULT 1 CHECK(typeof(committed)='integer' AND committed IN (0,1));")?;}
+            tx.execute_batch("ALTER TABLE accepted RENAME TO accepted_v2;")?;
+        }
+        let invalid_committed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM accepted_v2 WHERE typeof(committed)!='integer' OR committed NOT IN (0,1))",[],|r|r.get(0))?;
+        if invalid_committed{return Err(rusqlite::Error::InvalidQuery);}
         let (s,d,c,rows,bytes):(Vec<u8>,Vec<u8>,Vec<u8>,i64,i64)=tx.query_row("SELECT source,destination,commitment,max_rows,max_bytes FROM destination_policy WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
         if s.as_slice()!=&source[..] || d.as_slice()!=&destination[..] || c.as_slice()!=&policy.commitment[..] || rows!=max_rows || bytes!=max_bytes {return Err(rusqlite::Error::InvalidQuery);}
         let (used_rows,used_bytes)=Self::usage(&tx)?;
@@ -46,7 +51,7 @@ impl Destination {
         if !exists {tx.execute("INSERT INTO destination_retirement VALUES(1,0,0)",[])?;}
         let (enabled,floor)=Self::retirement_state(&tx)?;
         if enabled {
-            let bad:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM accepted WHERE id!=printf('seq:%019lld',CAST(substr(id,5) AS INTEGER)) OR id<=?) OR EXISTS(SELECT id FROM accepted GROUP BY id HAVING count(*)>1)",[format!("seq:{floor:019}")],|r|r.get(0))?;
+            let bad:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM accepted_v2 WHERE id!=printf('seq:%019lld',CAST(substr(id,5) AS INTEGER)) OR id<=?) OR EXISTS(SELECT id FROM accepted_v2 GROUP BY id HAVING count(*)>1)",[format!("seq:{floor:019}")],|r|r.get(0))?;
             if bad {return Err(rusqlite::Error::InvalidQuery);}
         }
         let evidence=minimum.map(|cp|enabled&&cp.accepts(&policy,secret,[floor]));
@@ -66,7 +71,7 @@ impl Destination {
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::checkpoint::guard_live_handle(&tx,self.checked)?;
         if Self::retirement_state(&tx)?.0 {tx.commit()?;return Ok(true);}
-        let ok=tx.execute("UPDATE destination_retirement SET enabled=1 WHERE singleton=1 AND enabled=0 AND floor=0 AND NOT EXISTS(SELECT 1 FROM accepted)",[])?==1;
+        let ok=tx.execute("UPDATE destination_retirement SET enabled=1 WHERE singleton=1 AND enabled=0 AND floor=0 AND NOT EXISTS(SELECT 1 FROM accepted_v2)",[])?==1;
         tx.commit()?;Ok(ok)
     }
 
@@ -80,10 +85,10 @@ impl Destination {
         if !enabled||through<floor{return Ok(false);}
         if through>floor{
             let end=format!("seq:{through:019}");
-            let (rows,bytes,pending):(i64,i64,i64)=tx.query_row("SELECT count(*),coalesce(sum(length(CAST(id AS BLOB))+length(payload)+16),0),coalesce(sum(CASE WHEN committed=1 THEN 0 ELSE 1 END),0) FROM accepted WHERE id<=?",[&end],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            let (rows,bytes,pending):(i64,i64,i64)=tx.query_row("SELECT count(*),coalesce(sum(length(CAST(id AS BLOB))+length(payload)+16),0),coalesce(sum(CASE WHEN committed=1 THEN 0 ELSE 1 END),0) FROM accepted_v2 WHERE id<=?",[&end],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
             if pending!=0 {return Ok(false);}
             if tx.execute("UPDATE destination_usage SET rows_used=rows_used-?,bytes_used=bytes_used-? WHERE singleton=1 AND rows_used>=? AND bytes_used>=?",params![rows,bytes,rows,bytes])?!=1{return Err(rusqlite::Error::InvalidQuery);}
-            if tx.execute("DELETE FROM accepted WHERE id<=? AND committed=1",[&end])?!=usize::try_from(rows).map_err(|_|rusqlite::Error::InvalidQuery)? {return Err(rusqlite::Error::InvalidQuery);}
+            if tx.execute("DELETE FROM accepted_v2 WHERE id<=? AND committed=1",[&end])?!=usize::try_from(rows).map_err(|_|rusqlite::Error::InvalidQuery)? {return Err(rusqlite::Error::InvalidQuery);}
             if tx.execute("UPDATE destination_retirement SET floor=? WHERE singleton=1 AND enabled=1 AND floor=?",params![through,floor])?!=1{return Err(rusqlite::Error::InvalidQuery);}
         }
         tx.commit()?;Ok(true)
@@ -122,7 +127,7 @@ impl Destination {
     }
 
     fn usage(tx:&rusqlite::Transaction<'_>)->Result<(i64,i64)> {
-        tx.query_row("SELECT count(*),coalesce(sum(length(CAST(id AS BLOB))+length(payload)+16),0) FROM accepted",[],|r|Ok((r.get(0)?,r.get(1)?)))
+        tx.query_row("SELECT count(*),coalesce(sum(length(CAST(id AS BLOB))+length(payload)+16),0) FROM accepted_v2",[],|r|Ok((r.get(0)?,r.get(1)?)))
     }
 
     /// Install an authenticated fence without committing the reference effect.
@@ -149,23 +154,23 @@ impl Destination {
         if enabled {
             let seq=key.strip_prefix("seq:").and_then(|s|s.parse::<i64>().ok());
             if !seq.is_some_and(|n|n>floor&&key==format!("seq:{n:019}")){return Ok(false);}
-            let collision:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM accepted WHERE id=? AND epoch!=?)",params![key,epoch],|r|r.get(0))?;
+            let collision:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM accepted_v2 WHERE id=? AND epoch!=?)",params![key,epoch],|r|r.get(0))?;
             if collision{return Ok(false);}
         }
-        let existing:Option<(i64,bool)>=tx.query_row("SELECT fence,payload=? FROM accepted WHERE id=? AND epoch=?",params![payload,key,epoch],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let existing:Option<(i64,bool)>=tx.query_row("SELECT fence,payload=? FROM accepted_v2 WHERE id=? AND epoch=?",params![payload,key,epoch],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         match existing {
             Some((old,same))=>{
                 if !same || fence<old {return Ok(false);}
-                if fence>old && tx.execute("UPDATE accepted SET fence=? WHERE id=? AND epoch=? AND fence<?",params![fence,key,epoch,fence])?!=1 {return Err(rusqlite::Error::InvalidQuery);}
+                if fence>old && tx.execute("UPDATE accepted_v2 SET fence=? WHERE id=? AND epoch=? AND fence<?",params![fence,key,epoch,fence])?!=1 {return Err(rusqlite::Error::InvalidQuery);}
             }
             None=>{
                 // Reserve once for either install or commit. Roll back on failed insert.
                 if tx.execute("UPDATE destination_usage SET rows_used=rows_used+1,bytes_used=bytes_used+? WHERE singleton=1 AND rows_used>=0 AND rows_used<? AND bytes_used>=0 AND bytes_used<=?-?",params![charge,self.max_rows,self.max_bytes,charge])?!=1 {return Ok(false);}
-                tx.execute("INSERT INTO accepted(id,epoch,fence,payload,committed) VALUES(?,?,?,?,?)",params![key,epoch,fence,payload,commit_effect])?;
+                tx.execute("INSERT INTO accepted_v2(id,epoch,fence,payload,committed) VALUES(?,?,?,?,?)",params![key,epoch,fence,payload,commit_effect])?;
             }
         }
         if commit_effect {
-            tx.execute("UPDATE accepted SET committed=1 WHERE id=? AND epoch=? AND fence=? AND committed=0",params![key,epoch,fence])?;
+            tx.execute("UPDATE accepted_v2 SET committed=1 WHERE id=? AND epoch=? AND fence=? AND committed=0",params![key,epoch,fence])?;
         }
         tx.commit()?;
         Ok(true)

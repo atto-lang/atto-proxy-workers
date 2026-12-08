@@ -2,7 +2,7 @@
 import itertools,re,sqlite3
 from pathlib import Path
 src=Path(__file__).with_name("destination.rs").read_text()
-sql=re.findall(r'"(UPDATE destination_usage SET rows_used=[^"]*)"',src)
+sql=re.findall(r'"(UPDATE destination_usage SET rows_used=rows_used\+1,[^"]*)"',src)
 assert len(sql)==1
 q=sql[0]
 M=2**63-1

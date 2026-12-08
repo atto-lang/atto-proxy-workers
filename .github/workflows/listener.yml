@@ -23,6 +23,10 @@ jobs:
       - run: python3 reference/listener/verify_subscription.py
       - run: python3 reference/listener/verify_shared_subscription.py
       - run: python3 reference/listener/verify_destination.py
+      - run: |
+          cd reference/listener
+          python3 -c 'import verify_destination_schema as v; from pathlib import Path; s=Path("destination.rs").read_text(); assert all(q in s for q in (v.ROSTER,v.SCHEMA,v.COLUMN,v.RENAME,v.VALID))'
+          TMPDIR=/dev/shm python3 verify_destination_schema.py
       - run: python3 reference/listener/verify_explicit_install.py
       - run: python3 reference/listener/verify_destination_usage.py
       - run: python3 reference/listener/verify_sequence.py
