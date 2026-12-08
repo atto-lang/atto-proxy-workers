@@ -136,4 +136,10 @@ jobs:
           z3 -smt2 conformance/formal/writer_gate.smt2 > /tmp/atto-writer-gate.txt
           cat /tmp/atto-writer-gate.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-writer-gate.txt").read_text().split() == ["unsat"]*7 + ["sat"]*2'
+      - run: TMPDIR=/dev/shm python3 conformance/formal/anchor_v3.py
+      - name: Verify V3 anchor schema and lock binding
+        run: |
+          z3 -smt2 conformance/formal/anchor_v3.smt2 > /tmp/atto-anchor-v3.txt
+          cat /tmp/atto-anchor-v3.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-anchor-v3.txt").read_text().split() == ["unsat"]*8 + ["sat"]*3'
       - run: cargo test --manifest-path reference/listener/Cargo.toml
