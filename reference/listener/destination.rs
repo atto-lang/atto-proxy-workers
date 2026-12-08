@@ -4,7 +4,7 @@ use std::{path::Path,time::Duration};
 
 /// A durable DLQ inbox for one source/destination pair. Its committed row is the
 /// reference effect. No arbitrary external effect or deletion API is provided.
-pub struct Destination { db:Connection, policy:ReceiptPolicy, max_rows:i64, max_bytes:i64 }
+pub struct Destination { db:Connection, policy:ReceiptPolicy, max_rows:i64, max_bytes:i64, checked:bool }
 
 impl Destination {
     pub fn open(path:impl AsRef<Path>,source:[u8;32],destination:[u8;32],secret:&[u8;32],max_rows:i64,max_bytes:i64)->Result<Self> {
@@ -52,7 +52,7 @@ impl Destination {
         let evidence=minimum.map(|cp|enabled&&cp.accepts(&policy,secret,[floor]));
         crate::checkpoint::enforce_open_gate(&tx,evidence)?;
         tx.commit()?;
-        Ok(Self{db,policy,max_rows,max_bytes})
+        Ok(Self{db,policy,max_rows,max_bytes,checked:evidence.is_some()})
     }
 
     fn retirement_state(tx:&rusqlite::Transaction<'_>)->Result<(bool,i64)>{
@@ -64,6 +64,7 @@ impl Destination {
     /// Offline setup, on an empty sink for a fresh source identity. No disable.
     pub fn enable_sequential_retirement(&mut self)->Result<bool>{
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::checkpoint::guard_live_handle(&tx,self.checked)?;
         if Self::retirement_state(&tx)?.0 {tx.commit()?;return Ok(true);}
         let ok=tx.execute("UPDATE destination_retirement SET enabled=1 WHERE singleton=1 AND enabled=0 AND floor=0 AND NOT EXISTS(SELECT 1 FROM accepted)",[])?==1;
         tx.commit()?;Ok(ok)
@@ -74,6 +75,7 @@ impl Destination {
     pub fn apply_retirement(&mut self,through:i64,secret:&[u8;32],tag:&[u8;32])->Result<bool>{
         if !self.policy.matches_key(secret)||!crate::receipt::verify_retirement(secret,&self.policy.source,&self.policy.destination,through,tag){return Ok(false);}
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::checkpoint::guard_live_handle(&tx,self.checked)?;
         let (enabled,floor)=Self::retirement_state(&tx)?;
         if !enabled||through<floor{return Ok(false);}
         if through>floor{
@@ -92,6 +94,7 @@ impl Destination {
     pub fn retirement_acknowledgement(&mut self,secret:&[u8;32])->Result<Option<(i64,[u8;32])>>{
         if !self.policy.matches_key(secret){return Ok(None);}
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::checkpoint::guard_live_handle(&tx,self.checked)?;
         let (enabled,floor)=Self::retirement_state(&tx)?;
         if !enabled||floor<=0{return Ok(None);}
         tx.commit()?;
@@ -102,6 +105,7 @@ impl Destination {
     pub fn destination_checkpoint(&mut self,secret:&[u8;32])->Result<Option<crate::DestinationCheckpoint>>{
         if !self.policy.matches_key(secret){return Ok(None);}
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::checkpoint::guard_live_handle(&tx,self.checked)?;
         let (enabled,floor)=Self::retirement_state(&tx)?;
         if !enabled{return Ok(None);}
         tx.commit()?;
@@ -111,6 +115,7 @@ impl Destination {
     /// Restore validation only; does not gate existing dispatch methods.
     pub fn validate_destination_checkpoint(&mut self,secret:&[u8;32],minimum:&crate::DestinationCheckpoint)->Result<bool>{
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::checkpoint::guard_live_handle(&tx,self.checked)?;
         let (enabled,floor)=Self::retirement_state(&tx)?;
         let ok=enabled&&minimum.accepts(&self.policy,secret,[floor]);
         tx.commit()?;Ok(ok)
@@ -139,6 +144,7 @@ impl Destination {
         let Some(charge)=key.len().checked_add(payload.len()).and_then(|n|n.checked_add(16)).and_then(|n|i64::try_from(n).ok()) else {return Ok(false);};
         if charge>self.max_bytes || !verify_delivery(secret,&self.policy.source,&self.policy.destination,key,epoch,fence,payload,authorization) {return Ok(false);}
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::checkpoint::guard_live_handle(&tx,self.checked)?;
         let (enabled,floor)=Self::retirement_state(&tx)?;
         if enabled {
             let seq=key.strip_prefix("seq:").and_then(|s|s.parse::<i64>().ok());

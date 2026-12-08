@@ -891,3 +891,36 @@ fn checked_open_activates_gate_and_rejects_unchecked_reopen()->Result<()>{
     assert!(Inbox::open_checked(&sp,65536,67108864,1024,67108864,1024,&secret,&sc).is_err());
     Ok(())
 }
+
+#[test]
+fn gate_activation_revokes_preexisting_unchecked_handles()->Result<()> {
+    use atto_listener_reference::Destination;
+    let dir=tempfile::tempdir().unwrap();let sp=dir.path().join("src");let dp=dir.path().join("dst");
+    let src=[83;32];let dst=[68;32];let secret=[7;32];
+    let mut old=Inbox::open(&sp)?;
+    let mut old_sink=Destination::open(&dp,src,dst,&secret,2,100)?;
+    assert!(old.require_authenticated_receipts(src,dst,&secret)?);
+    assert!(old.enable_sequential_admission()?);assert!(old_sink.enable_sequential_retirement()?);
+    let sc=old.source_checkpoint(&secret)?.unwrap();let dc=old_sink.destination_checkpoint(&secret)?.unwrap();
+    let mut current=Inbox::open_checked(&sp,65536,67108864,1024,67108864,1024,&secret,&sc)?;
+    let mut sink=Destination::open_checked(&dp,src,dst,&secret,2,100,&dc)?;
+    assert!(old.admit_sequenced(1,b"x",0).is_err());
+    assert!(old.claim("seq:0000000000000000001",0,5).is_err());
+    assert!(old.pending_dead_letter("seq:0000000000000000001").is_err());
+    assert!(old.source_checkpoint(&secret).is_err());
+    assert!(old_sink.destination_checkpoint(&secret).is_err());
+    assert!(old_sink.enable_sequential_retirement().is_err());
+    assert!(current.admit_sequenced(1,b"x",0)?);
+    let key="seq:0000000000000000001";
+    for now in 0..8 {assert!(current.claim(key,now,1)?.is_some());}
+    assert!(current.settle_exhausted(key,8)?);
+    let (_,f,_)=current.claim_dead_letter(key,8,5)?.unwrap();
+    let (p,auth)=current.authorize_dead_letter(key,8,f,8,&secret)?.unwrap();
+    assert!(old_sink.install_fence(key,8,f,&p,&secret,&auth).is_err());
+    assert!(old_sink.accept(key,8,f,&p,&secret,&auth).is_err());
+    let tag=sink.accept(key,8,f,&p,&secret,&auth)?.unwrap();
+    assert!(current.confirm_authenticated_dead_letter(key,8,f,8,&secret,&tag)?);
+    let db=rusqlite::Connection::open(&sp)?;db.execute("DELETE FROM checkpoint_open_gate",[])?;drop(db);
+    assert!(current.source_checkpoint(&secret).is_err());
+    Ok(())
+}
