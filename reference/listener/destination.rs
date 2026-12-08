@@ -77,6 +77,17 @@ impl Destination {
         tx.commit()?;Ok(true)
     }
 
+    /// Regenerate the current applied floor acknowledgement after a lost response.
+    /// No signature before a committed read of the persistent floor.
+    pub fn retirement_acknowledgement(&mut self,secret:&[u8;32])->Result<Option<(i64,[u8;32])>>{
+        if !self.policy.matches_key(secret){return Ok(None);}
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (enabled,floor)=Self::retirement_state(&tx)?;
+        if !enabled||floor<=0{return Ok(None);}
+        tx.commit()?;
+        Ok(Some((floor,crate::receipt::sign_retirement_ack(secret,&self.policy.source,&self.policy.destination,floor))))
+    }
+
     fn usage(tx:&rusqlite::Transaction<'_>)->Result<(i64,i64)> {
         tx.query_row("SELECT count(*),coalesce(sum(length(CAST(id AS BLOB))+length(payload)+16),0) FROM accepted",[],|r|Ok((r.get(0)?,r.get(1)?)))
     }
