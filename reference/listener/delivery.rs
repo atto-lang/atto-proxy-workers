@@ -6,7 +6,7 @@ pub struct Inbox(Connection);
 
 impl Inbox {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_inner(path, None, 65_536, 67_108_864, 1_024)
+        Self::open_inner(path, None, 65_536, 67_108_864, 1_024, 67_108_864)
     }
 
     /// Offline migration only: caller must establish a trusted time floor
@@ -14,30 +14,51 @@ impl Inbox {
     /// Stop all old coordinators before migration. Do not derive it from a lease deadline.
     pub fn open_with_trusted_floor(path: impl AsRef<Path>, floor: i64) -> Result<Self> {
         if floor < 0 { return Err(rusqlite::Error::InvalidQuery); }
-        Self::open_inner(path, Some(floor), 65_536, 67_108_864, 1_024)
+        Self::open_inner(path, Some(floor), 65_536, 67_108_864, 1_024, 67_108_864)
     }
 
     /// Immutable persisted capacity includes completed tombstones.
     pub fn open_with_capacity(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64) -> Result<Self> {
-        Self::open_inner(path, floor, max_rows, 67_108_864, 1_024)
+        Self::open_inner(path, floor, max_rows, 67_108_864, 1_024, 67_108_864)
     }
 
     /// Bound retained UTF-8 key bytes plus payload bytes, including tombstones.
     pub fn open_with_limits(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64) -> Result<Self> {
-        Self::open_inner(path, floor, max_rows, max_bytes, 1_024)
+        Self::open_inner(path, floor, max_rows, max_bytes, 1_024, max_bytes)
     }
 
     /// Persist a global limit on simultaneously live dispatch leases. Offline migration only.
     /// This bounds valid leases, not zombie workers or external side effects.
     pub fn open_with_dispatch_limit(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64) -> Result<Self> {
-        Self::open_inner(path, floor, max_rows, max_bytes, max_active)
+        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_bytes)
     }
 
     fn active_count(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<i64> {
         tx.query_row("SELECT count(*) FROM inbox WHERE done=0 AND deadline>?", [now], |r| r.get(0))
     }
 
-    fn open_inner(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64) -> Result<Self> {
+    /// Separate active-payload cap; counts both dispatch kinds under one policy.
+    pub fn open_with_dispatch_budgets(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64, max_active_bytes: i64) -> Result<Self> {
+        Self::open_inner(path, floor, max_rows, max_bytes, max_active, max_active_bytes)
+    }
+
+    fn live_usage(tx: &rusqlite::Transaction<'_>, now:i64) -> Result<(i64,i64)> {
+        let normal=Self::active_count(tx,now)?;
+        let dlq:i64=tx.query_row("SELECT count(*) FROM inbox WHERE done=2 AND dlq_deadline>?",[now],|r|r.get(0))?;
+        let bytes:i64=tx.query_row("SELECT coalesce(sum(length(payload)),0) FROM inbox WHERE (done=0 AND deadline>?) OR (done=2 AND dlq_deadline>?)",params![now,now],|r|r.get(0))?;
+        Ok((normal.checked_add(dlq).ok_or(rusqlite::Error::InvalidQuery)?,bytes))
+    }
+
+    fn can_dispatch(tx:&rusqlite::Transaction<'_>,key:&str,now:i64) -> Result<bool> {
+        let cap:i64=tx.query_row("SELECT max_active FROM dispatch_policy WHERE singleton=1",[],|r|r.get(0))?;
+        let byte_cap:i64=tx.query_row("SELECT max_active_bytes FROM dispatch_byte_policy WHERE singleton=1",[],|r|r.get(0))?;
+        let (active,used)=Self::live_usage(tx,now)?;
+        let incoming:Option<i64>=tx.query_row("SELECT length(payload) FROM inbox WHERE id=?",[key],|r|r.get(0)).optional()?;
+        Ok(incoming.is_some_and(|n| n>=0 && n<=byte_cap && used>=0 && used<=byte_cap-n && active<cap))
+    }
+
+    fn open_inner(path: impl AsRef<Path>, floor: Option<i64>, max_rows: i64, max_bytes: i64, max_active: i64, max_active_bytes:i64) -> Result<Self> {
+        if max_active_bytes<=0 || max_active_bytes>max_bytes { return Err(rusqlite::Error::InvalidQuery); }
         if max_active <= 0 { return Err(rusqlite::Error::InvalidQuery); }
         if max_bytes <= 0 { return Err(rusqlite::Error::InvalidQuery); }
         if max_rows <= 0 || floor.is_some_and(|v| v < 0) { return Err(rusqlite::Error::InvalidQuery); }
@@ -106,9 +127,11 @@ impl Inbox {
         tx.execute("INSERT OR IGNORE INTO dispatch_policy VALUES (1,?)", [max_active])?;
         let stored_active: i64 = tx.query_row("SELECT max_active FROM dispatch_policy WHERE singleton=1", [], |r| r.get(0))?;
         let tick: i64 = tx.query_row("SELECT tick FROM coordinator_clock WHERE singleton=1", [], |r| r.get(0))?;
-        let dlq_live: i64 = tx.query_row("SELECT count(*) FROM inbox WHERE done=2 AND dlq_deadline>?", [tick], |r| r.get(0))?;
-        if dlq_live > max_active { return Err(rusqlite::Error::InvalidQuery); }
-        if stored_active != max_active || Self::active_count(&tx, tick)? > max_active {
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS dispatch_byte_policy (singleton INTEGER PRIMARY KEY CHECK(singleton=1), max_active_bytes INTEGER NOT NULL CHECK(typeof(max_active_bytes)='integer' AND max_active_bytes>0));")?;
+        tx.execute("INSERT OR IGNORE INTO dispatch_byte_policy VALUES (1,?)",[max_active_bytes])?;
+        let stored_active_bytes:i64=tx.query_row("SELECT max_active_bytes FROM dispatch_byte_policy WHERE singleton=1",[],|r|r.get(0))?;
+        let (active,active_bytes)=Self::live_usage(&tx,tick)?;
+        if stored_active != max_active || stored_active_bytes != max_active_bytes || active>max_active || active_bytes>max_active_bytes {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;
@@ -158,8 +181,7 @@ impl Inbox {
             tx.commit()?;
             return Ok(None);
         }
-        let max_active: i64 = tx.query_row("SELECT max_active FROM dispatch_policy WHERE singleton=1", [], |r| r.get(0))?;
-        if Self::active_count(&tx, now)? >= max_active {
+        if !Self::can_dispatch(&tx,key,now)? {
             // Valid time observations persist even when capacity rejects admission.
             tx.commit()?;
             return Ok(None);
@@ -244,15 +266,12 @@ impl Inbox {
     }
 
     /// Claim a pending dead-letter intent with a separate dispatcher fence.
-    /// The persisted max_active policy independently caps live DLQ leases;
-    /// normal delivery and DLQ each have that cap, not a combined cap.
+    /// Normal and DLQ dispatch share the same count and active-payload budget.
     pub fn claim_dead_letter(&mut self, key: &str, now: i64, ttl: i64) -> Result<Option<(i64,i64,Vec<u8>)>> {
         let Some(deadline) = now.checked_add(ttl).filter(|_| now>=0 && ttl>0) else { return Ok(None); };
         let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !Self::observe(&tx,now)? { return Ok(None); }
-        let cap:i64=tx.query_row("SELECT max_active FROM dispatch_policy WHERE singleton=1",[],|r| r.get(0))?;
-        let active:i64=tx.query_row("SELECT count(*) FROM inbox WHERE done=2 AND dlq_deadline>?",[now],|r| r.get(0))?;
-        if active>=cap { tx.commit()?; return Ok(None); }
+        if !Self::can_dispatch(&tx,key,now)? { tx.commit()?; return Ok(None); }
         let row=tx.query_row("UPDATE inbox SET dlq_fence=dlq_fence+1,dlq_deadline=? WHERE id=? AND done=2 AND dlq_deadline<=? AND dlq_fence<9223372036854775807 RETURNING epoch,dlq_fence,payload",params![deadline,key,now],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         tx.commit()?;
         Ok(row)
