@@ -1,0 +1,3 @@
+# Framing parity, first three SDKs
+
+Local execution on the parent source revision ee34032e2c58637c26ff71ab96e14dad9d21656f, with exact matching blob hashes for Go, C++ and Java framing sources and tests. Go unit tests, C++ smoke and Java smoke passed. New adapter/harness blobs: Go 304a2b36ff3ff282bf854295cba7c24df46e2d47; C++ e9983caba85e810da104d1dbd1d27b66eee3e519; Java f317627164bd5f99b93a2a08a9fce7ff34ee33e1; Python 966bda8d84c16af36cbe9b9f31a4a27533cbbb8f. 99 ordered-pair roundtrips, 30 malformed-frame rejections. These tests use opaque bytes (including non-UTF8); they do not establish JSON validation or actor-level interoperability. Scala, Erlang and Rust are not locally executed. Exact-head CI remains required.
