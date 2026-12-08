@@ -5,9 +5,9 @@ from pathlib import Path
 
 SCHEMA = """CREATE TABLE inbox(id TEXT PRIMARY KEY, payload BLOB NOT NULL,
  epoch INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0,
- deadline INTEGER NOT NULL DEFAULT 0)"""
+ deadline INTEGER NOT NULL DEFAULT 0, next_eligible INTEGER NOT NULL DEFAULT 0)"""
 CLAIM = """UPDATE inbox SET epoch=epoch+1, deadline=? WHERE id=? AND done=0
- AND deadline<=? AND epoch<9223372036854775807 RETURNING epoch,payload"""
+ AND deadline<=? AND next_eligible<=? AND epoch<8 RETURNING epoch,payload"""
 COMPLETE = """UPDATE inbox SET done=1 WHERE id=? AND epoch=? AND done=0 AND deadline>?"""
 
 # Model rows are (payload, epoch, done, deadline); None means absent.
@@ -42,7 +42,7 @@ def sql(db, rows, op, mutant=False):
             db.execute('INSERT INTO inbox(id,payload) VALUES (?,?)',(str(key),arg))
         result = existing is None or bool(existing[0])
     elif kind == 'claim':
-        result = None if arg <= 0 else db.execute(CLAIM,(now+arg,str(key),now)).fetchone()
+        result = None if arg <= 0 else db.execute(CLAIM,(now+arg,str(key),now,now)).fetchone()
     else:
         query = COMPLETE if not mutant else COMPLETE.replace(' AND deadline>?',' AND deadline<=?')
         result = bool(arg > 0 and db.execute(query,(str(key),arg,now)).rowcount == 1)

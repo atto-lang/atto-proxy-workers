@@ -14,5 +14,6 @@ jobs:
       - run: python3 reference/listener/lease_model.py
       - run: python3 reference/listener/verify_delivery.py
       - run: python3 reference/listener/verify_usage.py
+      - run: python3 reference/listener/verify_retry.py
       - run: python3 reference/listener/verify_dispatch_capacity.py
       - run: cargo test --manifest-path reference/listener/Cargo.toml

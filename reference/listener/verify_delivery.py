@@ -12,8 +12,8 @@ def sql(prefix):
 
 observe = sql("UPDATE coordinator_clock SET tick=? WHERE")
 claim = sql("UPDATE inbox SET epoch")
-renew = sql("UPDATE inbox SET deadline")
-complete = sql("UPDATE inbox SET done")
+renew = sql("UPDATE inbox SET deadline=?")
+complete = sql("UPDATE inbox SET done=1")
 ops = [(op, now, epoch, ttl) for op in ("claim", "renew", "complete")
        for now in range(5) for epoch in (0, 1, 2, 3) for ttl in (1, 2)]
 
@@ -39,7 +39,7 @@ def actual(db, s, action):
     result = False
     if (op == "claim" or token > 0) and db.execute(observe,(now,now)).rowcount:
         if op == "claim":
-            result = db.execute(claim,(now+ttl,"q",now)).fetchone() is not None
+            result = db.execute(claim,(now+ttl,"q",now,now)).fetchone() is not None
         elif op == "renew":
             result = db.execute(renew,(now+ttl,"q",token,now,now+ttl)).rowcount == 1
         else:
@@ -49,7 +49,7 @@ def actual(db, s, action):
 
 def explore():
     db = sqlite3.connect(":memory:")
-    db.executescript("CREATE TABLE inbox(id TEXT PRIMARY KEY,payload BLOB,epoch INTEGER,deadline INTEGER,done INTEGER); INSERT INTO inbox VALUES('q',X'01',0,0,0); CREATE TABLE coordinator_clock(singleton INTEGER PRIMARY KEY,tick INTEGER); INSERT INTO coordinator_clock VALUES(1,0);")
+    db.executescript("CREATE TABLE inbox(id TEXT PRIMARY KEY,payload BLOB,epoch INTEGER,deadline INTEGER,done INTEGER,next_eligible INTEGER DEFAULT 0); INSERT INTO inbox(id,payload,epoch,deadline,done) VALUES('q',X'01',0,0,0); CREATE TABLE coordinator_clock(singleton INTEGER PRIMARY KEY,tick INTEGER); INSERT INTO coordinator_clock VALUES(1,0);")
     seen = {(0,0,0,0)}
     frontier = seen.copy()
     checks = 0

@@ -13,8 +13,8 @@ def extract(prefix):
 COUNT = extract("SELECT count(*) FROM inbox WHERE done=0 AND deadline>")
 OBSERVE = extract("UPDATE coordinator_clock SET tick=? WHERE")
 CLAIM = extract("UPDATE inbox SET epoch")
-RENEW = extract("UPDATE inbox SET deadline")
-COMPLETE = extract("UPDATE inbox SET done")
+RENEW = extract("UPDATE inbox SET deadline=?")
+COMPLETE = extract("UPDATE inbox SET done=1")
 
 def live(row, tick):
     return not row[2] and row[1] > tick
@@ -50,7 +50,7 @@ def actual(db,state,action,cap,mutant=False):
         if op=="claim":
             used=db.execute(COUNT,(now,)).fetchone()[0]
             if used < cap or mutant:
-                ok=db.execute(CLAIM,(now+ttl,key,now)).fetchone() is not None
+                ok=db.execute(CLAIM,(now+ttl,key,now,now)).fetchone() is not None
         elif op=="renew":
             ok=db.execute(RENEW,(now+ttl,key,arg,now,now+ttl)).rowcount==1
         else:
@@ -61,9 +61,9 @@ def actual(db,state,action,cap,mutant=False):
 
 def explore():
     db=sqlite3.connect(":memory:")
-    db.executescript("CREATE TABLE inbox(id TEXT PRIMARY KEY,payload BLOB,epoch INTEGER,deadline INTEGER,done INTEGER); CREATE TABLE coordinator_clock(singleton INTEGER PRIMARY KEY,tick INTEGER); INSERT INTO coordinator_clock VALUES(1,0);")
+    db.executescript("CREATE TABLE inbox(id TEXT PRIMARY KEY,payload BLOB,epoch INTEGER,deadline INTEGER,done INTEGER,next_eligible INTEGER DEFAULT 0); CREATE TABLE coordinator_clock(singleton INTEGER PRIMARY KEY,tick INTEGER); INSERT INTO coordinator_clock VALUES(1,0);")
     for key in range(3):
-        db.execute("INSERT INTO inbox VALUES(?,X'01',0,0,0)",(str(key),))
+        db.execute("INSERT INTO inbox(id,payload,epoch,deadline,done) VALUES(?,X'01',0,0,0)",(str(key),))
     ops=list(product(("claim","renew","complete"),range(3),range(3),range(3),(1,2)))
     totals=[0,0,0]
     for cap in (1,2):

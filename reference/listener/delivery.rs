@@ -68,6 +68,11 @@ impl Inbox {
         let count: i64 = tx.query_row("SELECT count(*) FROM inbox", [], |r| r.get(0))?;
         if stored != max_rows || count > max_rows { return Err(rusqlite::Error::InvalidQuery); }
         tx.prepare("SELECT id,payload,epoch,done,deadline FROM inbox LIMIT 0")?;
+        // Offline schema migration; older coordinators must be stopped first.
+        let has_retry: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('inbox') WHERE name='next_eligible')", [], |r| r.get(0))?;
+        if !has_retry {
+            tx.execute_batch("ALTER TABLE inbox ADD COLUMN next_eligible INTEGER NOT NULL DEFAULT 0 CHECK(next_eligible>=0);")?;
+        }
         tx.execute_batch("CREATE TABLE IF NOT EXISTS inbox_byte_policy (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), max_bytes INTEGER NOT NULL CHECK(max_bytes>0)
         );")?;
@@ -136,7 +141,7 @@ impl Inbox {
             tx.commit()?;
             return Ok(None);
         }
-        let row = tx.query_row("UPDATE inbox SET epoch=epoch+1, deadline=? WHERE id=? AND done=0 AND deadline<=? AND epoch<9223372036854775807 RETURNING epoch,payload", params![deadline,key,now], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let row = tx.query_row("UPDATE inbox SET epoch=epoch+1, deadline=? WHERE id=? AND done=0 AND deadline<=? AND next_eligible<=? AND epoch<8 RETURNING epoch,payload", params![deadline,key,now,now], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         tx.commit()?;
         Ok(row)
     }
@@ -157,6 +162,45 @@ impl Inbox {
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !Self::observe(&tx, now)? { return Ok(false); }
         let n = tx.execute("UPDATE inbox SET done=1 WHERE id=? AND epoch=? AND done=0 AND deadline>?", params![key,epoch,now])?;
+        tx.commit()?;
+        Ok(n == 1)
+    }
+
+    /// Fail a live attempt and persist its next eligible time. Epoch is also the
+    /// attempt count. At eight attempts the retained row becomes a DLQ outbox item.
+    pub fn fail(&mut self, key: &str, epoch: i64, now: i64, delay: i64) -> Result<bool> {
+        if epoch <= 0 { return Ok(false); }
+        let Some(next) = now.checked_add(delay).filter(|_| now >= 0 && delay > 0) else { return Ok(false); };
+        let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !Self::observe(&tx, now)? { return Ok(false); }
+        let n = tx.execute("UPDATE inbox SET deadline=0,next_eligible=?,done=CASE WHEN epoch>=8 THEN 2 ELSE 0 END WHERE id=? AND epoch=? AND done=0 AND deadline>?", params![next,key,epoch,now])?;
+        tx.commit()?;
+        Ok(n == 1)
+    }
+
+    /// Settle exhausted leases after expiration; a coordinator must sweep these.
+    /// Lower-attempt expired leases retain the original immediate-reclaim behavior.
+    pub fn settle_exhausted(&mut self, key: &str, now: i64) -> Result<bool> {
+        if now < 0 { return Ok(false); }
+        let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !Self::observe(&tx, now)? { return Ok(false); }
+        let n = tx.execute("UPDATE inbox SET done=2,deadline=0 WHERE id=? AND done=0 AND epoch>=8 AND deadline<=?", params![key,now])?;
+        tx.commit()?;
+        Ok(n == 1)
+    }
+
+    /// A pending dead-letter row is itself the durable outbox; no copied payload.
+    /// Concurrent readers may send duplicates: destination must deduplicate.
+    pub fn pending_dead_letter(&self, key: &str) -> Result<Option<(i64, Vec<u8>)>> {
+        self.0.query_row("SELECT epoch,payload FROM inbox WHERE id=? AND done=2", [key], |r| Ok((r.get(0)?,r.get(1)?))).optional()
+    }
+
+    /// Call only after the destination durably accepts the dead-letter record.
+    /// Retain the original tombstone and usage charge.
+    pub fn confirm_dead_letter(&mut self, key: &str, epoch: i64) -> Result<bool> {
+        if epoch <= 0 { return Ok(false); }
+        let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n = tx.execute("UPDATE inbox SET done=3 WHERE id=? AND epoch=? AND done=2", params![key,epoch])?;
         tx.commit()?;
         Ok(n == 1)
     }
