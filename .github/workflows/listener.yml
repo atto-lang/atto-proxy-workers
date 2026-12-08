@@ -49,6 +49,10 @@ jobs:
       - run: python3 reference/listener/verify_destination_retirement.py
       - run: python3 reference/listener/verify_retirement_window.py
       - run: python3 reference/listener/verify_checkpoint_gate.py
+      - name: Verify live gate SQL and transaction reference
+        run: |
+          python3 -c 'from pathlib import Path; import sys; sys.path.insert(0,"reference/listener"); import verify_live_gate as v; s=Path("reference/listener/checkpoint.rs").read_text(); assert all(q in s for q in (v.SCHEMA,v.READ,v.ACTIVATE))'
+          python3 reference/listener/verify_live_gate.py
       - name: Verify live checkpoint gate induction
         run: |
           z3 -smt2 conformance/formal/live_gate.smt2 > /tmp/atto-live-gate.txt
