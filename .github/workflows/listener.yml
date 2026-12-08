@@ -160,4 +160,9 @@ jobs:
           z3 -smt2 conformance/formal/fifo_fence.smt2 > /tmp/atto-fifo-fence.txt
           cat /tmp/atto-fifo-fence.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-fifo-fence.txt").read_text().split() == ["unsat"]*8 + ["sat"]*3'
+      - name: Verify destination schema transition
+        run: |
+          z3 -smt2 conformance/formal/destination_schema.smt2 > /tmp/atto-dest-schema.txt
+          cat /tmp/atto-dest-schema.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-dest-schema.txt").read_text().split() == ["unsat"]*7 + ["sat"]*3'
       - run: cargo test --manifest-path reference/listener/Cargo.toml
