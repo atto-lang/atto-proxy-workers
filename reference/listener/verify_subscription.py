@@ -46,7 +46,7 @@ def actual(db,state,action,g,s,mutant=None):
 def main():
     db=sqlite3.connect(":memory:")
     db.executescript("CREATE TABLE inbox(id TEXT PRIMARY KEY,payload BLOB,epoch INTEGER,deadline INTEGER,done INTEGER,next_eligible INTEGER,subscription INTEGER,dlq_deadline INTEGER DEFAULT 0); CREATE TABLE coordinator_clock(singleton INTEGER PRIMARY KEY,tick INTEGER); INSERT INTO coordinator_clock VALUES(1,0);")
-    for i,s in enumerate(GROUPS): db.execute("INSERT INTO inbox VALUES(?,X'01',0,0,0,0,?)",(str(i),s))
+    for i,s in enumerate(GROUPS): db.execute("INSERT INTO inbox(id,payload,epoch,deadline,done,next_eligible,subscription) VALUES(?,X'01',0,0,0,0,?)",(str(i),s))
     ops=list(product(("claim","renew","complete","fail"),range(3),range(3),range(3)))
     checks=states=0; mutants={"global":0,"scope":0}
     for g,s in ((1,1),(2,1),(2,2)):
