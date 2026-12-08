@@ -1,0 +1,20 @@
+name: Cross-language framing
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build three native framing adapters
+        run: |
+          set -eu
+          mkdir -p /tmp/atto-java
+          (cd sdk/golang; go build -o /tmp/atto-go ./cmd/frame-echo)
+          c++ -std=c++20 -Wall -Wextra -Werror -Isdk/cpp/include sdk/cpp/tests/frame_echo.cpp -o /tmp/atto-cpp
+          javac -d /tmp/atto-java sdk/java/src/main/java/org/attolang/proxy/Frame.java sdk/java/src/test/java/org/attolang/proxy/FrameEcho.java
+      - name: Ordered pair parity
+        run: |
+          python3 conformance/integration/framing_matrix.py '{"go":["/tmp/atto-go"],"cpp":["/tmp/atto-cpp"],"java":["java","-cp","/tmp/atto-java","org.attolang.proxy.FrameEcho"]}'
