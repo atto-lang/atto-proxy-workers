@@ -5,6 +5,8 @@ use std::time::Duration;
 pub struct Inbox(Connection);
 
 mod receipt;
+mod checkpoint;
+pub use checkpoint::{SourceCheckpoint,DestinationCheckpoint};
 mod destination;
 pub use destination::Destination;
 pub use receipt::{sign_destination_receipt,LeaseTokenV2,ReceiptDomainV2,sign_v2,verify_v2};
@@ -250,6 +252,34 @@ impl Inbox {
         if through>Self::retired(&tx)? {return Ok(false);}
         if through>old && tx.execute("UPDATE sequence_policy SET acknowledged=? WHERE singleton=1 AND enabled=1 AND acknowledged<=? AND retired>=?",params![through,through,through])?!=1 {return Err(rusqlite::Error::InvalidQuery);}
         tx.commit()?;Ok(true)
+    }
+
+    fn checkpoint_state(tx:&rusqlite::Transaction<'_>)->Result<Option<[i64;4]>>{
+        let (enabled,high)=Self::sequence_state(tx)?;
+        if !enabled{return Ok(None);}
+        let tick:i64=tx.query_row("SELECT tick FROM coordinator_clock WHERE singleton=1",[],|r|r.get(0))?;
+        Ok(Some([high,Self::retired(tx)?,Self::acknowledged(tx)?,tick]))
+    }
+
+    /// Export a signed lower-bound snapshot for an independent trusted store.
+    /// The operator must persist the latest checkpoint outside the backup domain.
+    pub fn source_checkpoint(&mut self,secret:&[u8;32])->Result<Option<SourceCheckpoint>>{
+        let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(policy)=Self::receipt_policy(&tx)? else{return Ok(None);};
+        if !policy.matches_key(secret){return Ok(None);}
+        let Some(values)=Self::checkpoint_state(&tx)? else{return Ok(None);};
+        tx.commit()?;
+        Ok(SourceCheckpoint::sign(&policy,secret,values))
+    }
+
+    /// Restore validation only. Quiesce all workers and verify the independently
+    /// retained latest checkpoint before enabling any dispatch or admission.
+    pub fn validate_source_checkpoint(&mut self,secret:&[u8;32],minimum:&SourceCheckpoint)->Result<bool>{
+        let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(policy)=Self::receipt_policy(&tx)? else{return Ok(false);};
+        let Some(current)=Self::checkpoint_state(&tx)? else{return Ok(false);};
+        let ok=minimum.accepts(&policy,secret,current);
+        tx.commit()?;Ok(ok)
     }
 
     /// (admitted, source retired, destination acknowledged).

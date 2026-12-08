@@ -836,3 +836,33 @@ fn retirement_window_backpressures_until_acknowledgement()->Result<()>{
     assert_eq!(a.retirement_progress()?,Some((257,257,256)));
     Ok(())
 }
+
+#[test]
+fn trusted_external_checkpoint_rejects_stale_source_and_destination()->Result<()>{
+    use atto_listener_reference::Destination;
+    let dir=tempfile::tempdir().unwrap();
+    let sp=dir.path().join("source");let dp=dir.path().join("dest");
+    let source=[83;32];let dest=[68;32];let secret=[7;32];
+    let mut a=Inbox::open(&sp)?;let mut b=Destination::open(&dp,source,dest,&secret,2,100)?;
+    assert!(a.require_authenticated_receipts(source,dest,&secret)?);
+    assert!(a.enable_sequential_admission()?);assert!(b.enable_sequential_retirement()?);
+    let old=a.source_checkpoint(&secret)?.unwrap();
+    drop(a);drop(b);
+    let sb=dir.path().join("source-backup");let db=dir.path().join("dest-backup");
+    std::fs::copy(&sp,&sb).unwrap();std::fs::copy(&dp,&db).unwrap();
+    let mut a=Inbox::open(&sp)?;let mut b=Destination::open(&dp,source,dest,&secret,2,100)?;
+    assert!(a.admit_sequenced(1,b"x",0)?);
+    let (epoch,_)=a.claim("seq:0000000000000000001",1,2)?.unwrap();
+    assert!(a.complete("seq:0000000000000000001",epoch,1)?);
+    let grant=a.retire_prefix(1,&secret)?.unwrap();assert!(b.apply_retirement(1,&secret,&grant)?);
+    let (floor,tag)=b.retirement_acknowledgement(&secret)?.unwrap();assert!(a.acknowledge_retirement(floor,&secret,&tag)?);
+    let sc=a.source_checkpoint(&secret)?.unwrap();let dc=b.destination_checkpoint(&secret)?.unwrap();
+    assert!(a.validate_source_checkpoint(&secret,&sc)?);assert!(b.validate_destination_checkpoint(&secret,&dc)?);
+    assert!(a.validate_source_checkpoint(&secret,&old)?);
+    let mut stale=Inbox::open(&sb)?;let mut stale_dest=Destination::open(&db,source,dest,&secret,2,100)?;
+    assert!(!stale.validate_source_checkpoint(&secret,&sc)?);
+    assert!(!stale_dest.validate_destination_checkpoint(&secret,&dc)?);
+    let mut tampered=sc.clone();tampered.values[3]=0;
+    assert!(!a.validate_source_checkpoint(&secret,&tampered)?);
+    Ok(())
+}

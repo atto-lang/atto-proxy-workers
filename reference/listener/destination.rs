@@ -88,6 +88,24 @@ impl Destination {
         Ok(Some((floor,crate::receipt::sign_retirement_ack(secret,&self.policy.source,&self.policy.destination,floor))))
     }
 
+    /// Export the current destination floor to an independent trusted store.
+    pub fn destination_checkpoint(&mut self,secret:&[u8;32])->Result<Option<crate::DestinationCheckpoint>>{
+        if !self.policy.matches_key(secret){return Ok(None);}
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (enabled,floor)=Self::retirement_state(&tx)?;
+        if !enabled{return Ok(None);}
+        tx.commit()?;
+        Ok(crate::DestinationCheckpoint::sign(&self.policy,secret,[floor]))
+    }
+
+    /// Restore validation only; does not gate existing dispatch methods.
+    pub fn validate_destination_checkpoint(&mut self,secret:&[u8;32],minimum:&crate::DestinationCheckpoint)->Result<bool>{
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (enabled,floor)=Self::retirement_state(&tx)?;
+        let ok=enabled&&minimum.accepts(&self.policy,secret,[floor]);
+        tx.commit()?;Ok(ok)
+    }
+
     fn usage(tx:&rusqlite::Transaction<'_>)->Result<(i64,i64)> {
         tx.query_row("SELECT count(*),coalesce(sum(length(CAST(id AS BLOB))+length(payload)+16),0) FROM accepted",[],|r|Ok((r.get(0)?,r.get(1)?)))
     }
