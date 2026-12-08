@@ -203,6 +203,9 @@ impl Inbox {
         if !has_floor {tx.execute_batch("ALTER TABLE sequence_policy ADD COLUMN retired INTEGER NOT NULL DEFAULT 0 CHECK(typeof(retired)='integer' AND retired>=0 AND retired<=high);")?;}
         let (enabled,high)=Self::sequence_state(&tx)?;
         let retired=Self::retired(&tx)?;
+        let has_ack:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('sequence_policy') WHERE name='acknowledged')",[],|r|r.get(0))?;
+        if !has_ack {tx.execute_batch("ALTER TABLE sequence_policy ADD COLUMN acknowledged INTEGER NOT NULL DEFAULT 0 CHECK(typeof(acknowledged)='integer' AND acknowledged>=0 AND acknowledged<=retired);")?;}
+        Self::acknowledged(&tx)?;
         if enabled {
             let bad:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE id!=printf('seq:%019lld',CAST(substr(id,5) AS INTEGER)) OR CAST(substr(id,5) AS INTEGER)<=0 OR CAST(substr(id,5) AS INTEGER)>?)",[high],|r|r.get(0))?;
             let old:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE id<=?)",[format!("seq:{retired:019}")],|r|r.get(0))?;
@@ -228,6 +231,34 @@ impl Inbox {
         let (enabled,high)=Self::sequence_state(tx)?;
         if floor<0 || floor>high || (!enabled&&floor!=0) {return Err(rusqlite::Error::InvalidQuery);}
         Ok(floor)
+    }
+
+    fn acknowledged(tx:&rusqlite::Transaction<'_>)->Result<i64>{
+        let floor:i64=tx.query_row("SELECT acknowledged FROM sequence_policy WHERE singleton=1",[],|r|r.get(0))?;
+        if floor<0 || floor>Self::retired(tx)? {return Err(rusqlite::Error::InvalidQuery);}
+        Ok(floor)
+    }
+
+    /// Durable acknowledgement of the destination's applied retirement floor.
+    /// Acknowledgements may be replayed, but never advance beyond local retirement.
+    pub fn acknowledge_retirement(&mut self,through:i64,secret:&[u8;32],tag:&[u8;32])->Result<bool>{
+        if through<=0 {return Ok(false);}
+        let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(policy)=Self::receipt_policy(&tx)? else {return Ok(false);};
+        if !Self::sequence_state(&tx)?.0 || !policy.matches_key(secret) || !receipt::verify_retirement_ack(secret,&policy.source,&policy.destination,through,tag){return Ok(false);}
+        let old=Self::acknowledged(&tx)?;
+        if through>Self::retired(&tx)? {return Ok(false);}
+        if through>old && tx.execute("UPDATE sequence_policy SET acknowledged=? WHERE singleton=1 AND enabled=1 AND acknowledged<=? AND retired>=?",params![through,through,through])?!=1 {return Err(rusqlite::Error::InvalidQuery);}
+        tx.commit()?;Ok(true)
+    }
+
+    /// (admitted, source retired, destination acknowledged).
+    pub fn retirement_progress(&mut self)->Result<Option<(i64,i64,i64)>>{
+        let tx=self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (enabled,high)=Self::sequence_state(&tx)?;
+        if !enabled{return Ok(None);}
+        let result=(high,Self::retired(&tx)?,Self::acknowledged(&tx)?);
+        tx.commit()?;Ok(Some(result))
     }
 
     /// Retire an explicitly requested terminal prefix, at most 256 identities.

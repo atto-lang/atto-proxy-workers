@@ -45,4 +45,5 @@ jobs:
           z3 -smt2 conformance/formal/prefix_retirement_induction.smt2 > /tmp/atto-prefix-proof.txt
           cat /tmp/atto-prefix-proof.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-prefix-proof.txt").read_text().split() == ["unsat"]*6 + ["sat"]*3'
+      - run: python3 reference/listener/verify_retirement_ack.py
       - run: cargo test --manifest-path reference/listener/Cargo.toml
