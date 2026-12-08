@@ -13,6 +13,8 @@ mod writer_completion;
 pub use writer_completion::WriterCompletion;
 mod writer_authority;
 pub use writer_authority::{WriterAuthority,WriterGrant,WriterOp,sign_writer_grant};
+mod writer_scoped;
+pub use writer_scoped::{ScopedWriterAuthority,sign_scoped_writer_grant};
 mod writer_auth;
 pub use writer_auth::sign_writer_retirement_ack;
 pub use receipt::{sign_destination_receipt,LeaseTokenV2,ReceiptDomainV2,sign_v2,verify_v2};
