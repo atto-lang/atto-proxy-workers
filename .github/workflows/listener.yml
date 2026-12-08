@@ -185,4 +185,9 @@ jobs:
           cat /tmp/atto-atomic-writer.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-atomic-writer.txt").read_text().split() == ["unsat"]*9 + ["sat"]*4'
       - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_authority.py
+      - name: Verify generation-bound writer authority
+        run: |
+          z3 -smt2 conformance/formal/writer_authority.smt2 > /tmp/atto-writer-authority.txt
+          cat /tmp/atto-writer-authority.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-writer-authority.txt").read_text().split() == ["unsat"]*8 + ["sat"]*4'
       - run: cargo test --manifest-path reference/listener/Cargo.toml
