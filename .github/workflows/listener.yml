@@ -11,6 +11,7 @@ jobs:
         with:
           persist-credentials: false
       - run: git rev-parse HEAD HEAD^{tree}
+      - run: node conformance/formal/worker-durable-bridge-model.mjs
       - run: python3 reference/listener/lease_model.py
       - run: python3 reference/listener/verify_delivery.py
       - run: python3 reference/listener/verify_usage.py

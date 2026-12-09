@@ -40,6 +40,7 @@ pub(crate) struct PreparedDispatch {
     token:Cancellation,
 }
 impl PreparedDispatch {
+    pub(crate) fn request(&self)->Option<u64>{self.message.request()}
     pub(crate) fn run(&mut self)->(bool,Result<Vec<u8>,Error>){
         if self.token.is_cancelled(){return (false,Err(Error::Cancelled))}
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||(self.handler)(self.message.bytes(),&self.token))){

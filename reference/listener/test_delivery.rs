@@ -951,3 +951,71 @@ fn destination_schema_migration_preserves_legacy_effect_and_rejects_split_roster
     drop(Destination::open(&path,source,dest,&secret,2,40)?);
     Ok(())
 }
+
+#[test]
+fn worker_bridge_reopen_and_reassignment_respects_existing_lease() -> Result<()> {
+    use atto_listener_reference::AttemptState as S;
+    use atto_proxy::{executor::{PersistentExecutor,ExecutorEvent},pool::PoolLimits,supervisor::WorkerLimits,worker::Cancellation};
+    use std::time::{Instant,Duration};
+    let dir=tempfile::tempdir().unwrap();let path=dir.path().join("worker-bridge.db");
+    let mut inbox=Inbox::open(&path)?;
+    assert!(inbox.admit("work:1",b"payload")?);
+    let claim=inbox.claim_for_worker("work:1",0,10)?.unwrap();
+    let old=claim.epoch();
+    let mut executor=PersistentExecutor::new([1;16],PoolLimits{max_workers:1,
+        worker:WorkerLimits{actors:1,queue:1,pending:1},bytes_per_worker:64,max_reserved_bytes:64}).unwrap();
+    let w=executor.scale_up().unwrap();
+    let a=executor.register(&w,Box::new(|v,_|Ok(v.to_vec()))).unwrap();
+    let producer=executor.producer(&a).unwrap();
+    let attempt=claim.submit(&producer,1).unwrap();
+    match executor.wait_next(1,&Cancellation::default(),Instant::now()+Duration::from_secs(5)){
+        Some(ExecutorEvent::Completion(c))=>{
+            assert!(attempt.matches_completion(&c));assert_eq!(c.result,Ok(Some(b"payload".to_vec())));
+        },other=>panic!("unexpected {other:?}")
+    }
+    // A local result never acknowledges durable completion.
+    assert_eq!(inbox.inspect_worker_attempt(attempt.key(),old,1)?,Some(S::Live));
+    drop(inbox);drop(executor);
+    let mut reopened=Inbox::open(&path)?;
+    assert_eq!(reopened.inspect_worker_attempt("work:1",old,9)?,Some(S::Live));
+    assert!(reopened.claim_for_worker("work:1",9,10)?.is_none());
+    assert_eq!(reopened.inspect_worker_attempt("work:1",old,10)?,Some(S::Expired));
+    assert!(!reopened.complete("work:1",old,10)?);
+    assert!(reopened.claim_for_worker("work:1",10,10)?.is_none());
+    assert_eq!(reopened.recover_expired_batch(10,1)?,Some(1));
+    assert_eq!(reopened.inspect_worker_attempt("work:1",old,10)?,Some(S::AwaitingRetry));
+    assert!(reopened.claim_for_worker("work:1",1009,10)?.is_none());
+    let new=reopened.claim_for_worker("work:1",1010,10)?.unwrap();
+    assert!(new.epoch()>old);
+    assert_eq!(reopened.inspect_worker_attempt("work:1",old,1010)?,Some(S::Superseded));
+    assert!(!reopened.complete("work:1",old,1010)?);
+    assert_eq!(reopened.inspect_worker_attempt("work:1",new.epoch(),1009)?,None);
+    Ok(())
+}
+#[test]
+fn worker_bridge_rejects_unrelated_completion_and_failed_admission_keeps_lease() -> Result<()> {
+    use atto_listener_reference::AttemptState as S;
+    use atto_proxy::{executor::{PersistentExecutor,ExecutorEvent,ExecutorError},pool::PoolLimits,supervisor::WorkerLimits,worker::Cancellation,host::Error};
+    use std::time::{Instant,Duration};
+    let mut inbox=Inbox::open(":memory:")?;
+    assert!(inbox.admit("a",b"a")?);assert!(inbox.admit("b",b"b")?);
+    let mut executor=PersistentExecutor::new([1;16],PoolLimits{max_workers:2,
+        worker:WorkerLimits{actors:1,queue:1,pending:1},bytes_per_worker:64,max_reserved_bytes:128}).unwrap();
+    let w1=executor.scale_up().unwrap();let w2=executor.scale_up().unwrap();
+    let a=executor.register(&w1,Box::new(|v,_|Ok(v.to_vec()))).unwrap();
+    let b=executor.register(&w2,Box::new(|v,_|Ok(v.to_vec()))).unwrap();
+    let p=executor.producer(&a).unwrap();let q=executor.producer(&b).unwrap();
+    let attempt=inbox.claim_for_worker("a",0,10)?.unwrap().submit(&p,1).unwrap();
+    q.send(atto_proxy::host::Message{request:Some(1),bytes:vec![2]}).unwrap();
+    let c=Cancellation::default();assert_eq!(executor.try_start(&w2,&c),Ok(true));
+    // Only the second worker was dispatched manually; ceiling one prevents
+    // pumping the first worker until its peer completion is collected.
+    match executor.wait_next(1,&c,Instant::now()+Duration::from_secs(5)){
+        Some(ExecutorEvent::Completion(c))=>assert!(!attempt.matches_completion(&c)),
+        other=>panic!("unexpected {other:?}")
+    }
+    let failed=inbox.claim_for_worker("b",0,10)?.unwrap().submit(&p,1).err().unwrap();
+    assert_eq!(failed.error,ExecutorError::Host(Error::Duplicate));
+    assert_eq!(inbox.inspect_worker_attempt(&failed.key,failed.epoch,1)?,Some(S::Live));
+    Ok(())
+}
