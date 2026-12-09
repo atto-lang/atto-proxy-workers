@@ -1053,3 +1053,22 @@ fn worker_binding_survives_reopen_and_rejects_expired_claim() -> Result<()>{
     assert_eq!(db.worker_binding("a",next)?,Some(p.durable_binding(3)));
     Ok(())
 }
+
+#[test]
+fn worker_binding_rejects_mismatched_claim_payload() -> Result<()>{
+    use atto_listener_reference::BoundSubmission as B;
+    use atto_proxy::{executor::PersistentExecutor,pool::PoolLimits,supervisor::WorkerLimits};
+    let mut a=Inbox::open(":memory:")?;let mut b=Inbox::open(":memory:")?;
+    assert!(a.admit("same",b"first")?);assert!(b.admit("same",b"second")?);
+    let claim=a.claim_for_worker("same",0,10)?.unwrap();
+    let other=b.claim_for_worker("same",0,10)?.unwrap();
+    let epoch=other.epoch();assert_eq!(claim.epoch(),epoch);
+    let mut e=PersistentExecutor::new([3;16],PoolLimits{max_workers:1,
+        worker:WorkerLimits{actors:1,queue:1,pending:1},bytes_per_worker:64,max_reserved_bytes:64}).unwrap();
+    let w=e.scale_up().unwrap();let actor=e.register(&w,Box::new(|v,_|Ok(v.to_vec()))).unwrap();
+    let p=e.producer(&actor).unwrap();
+    assert!(matches!(b.submit_worker_claim(claim,&p,1,0)?,B::Rejected));
+    assert_eq!(b.worker_binding("same",epoch)?,None);
+    assert!(matches!(b.submit_worker_claim(other,&p,1,0)?,B::Admitted(_)));
+    Ok(())
+}

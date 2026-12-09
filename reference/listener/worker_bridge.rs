@@ -9,7 +9,7 @@ const ADD_EPOCH:&str="ALTER TABLE inbox ADD COLUMN worker_binding_epoch INTEGER 
 const ADD_BINDING:&str="ALTER TABLE inbox ADD COLUMN worker_binding BLOB CHECK(worker_binding IS NULL OR (typeof(worker_binding)='blob' AND length(worker_binding)=56))";
 const INDEX:&str="CREATE UNIQUE INDEX IF NOT EXISTS inbox_worker_request ON inbox(substr(worker_binding,1,32)) WHERE worker_binding IS NOT NULL";
 const INVALID:&str="SELECT EXISTS(SELECT 1 FROM inbox WHERE typeof(worker_binding_epoch)!='integer' OR worker_binding_epoch<0 OR worker_binding_epoch>epoch OR (worker_binding_epoch=0)!=(worker_binding IS NULL) OR (worker_binding IS NOT NULL AND (typeof(worker_binding)!='blob' OR length(worker_binding)!=56)))";
-const BIND:&str="UPDATE inbox SET worker_binding_epoch=epoch,worker_binding=?1 WHERE id=?2 AND epoch=?3 AND done=0 AND deadline>?4 AND worker_binding_epoch<epoch AND NOT EXISTS(SELECT 1 FROM inbox WHERE worker_binding IS NOT NULL AND substr(worker_binding,1,32)=substr(?1,1,32))";
+const BIND:&str="UPDATE inbox SET worker_binding_epoch=epoch,worker_binding=?1 WHERE id=?2 AND epoch=?3 AND done=0 AND deadline>?4 AND payload=?5 AND worker_binding_epoch<epoch AND NOT EXISTS(SELECT 1 FROM inbox WHERE worker_binding IS NOT NULL AND substr(worker_binding,1,32)=substr(?1,1,32))";
 
 /// Offline migration, like the existing inbox schema migrations. Store one
 /// fixed-size binding per retained inbox row; no independent unbounded table.
@@ -76,7 +76,7 @@ impl Inbox{
         let tx=self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::checkpoint::guard_live_handle(&tx,self.1)?;
         if !Self::observe(&tx,now)?{return Ok(BoundSubmission::Rejected)}
-        let n=tx.execute(BIND,params![&binding[..],&claim.key,claim.epoch,now])?;
+        let n=tx.execute(BIND,params![&binding[..],&claim.key,claim.epoch,now,&claim.payload])?;
         tx.commit()?;
         if n!=1{return Ok(BoundSubmission::Rejected)}
         Ok(match claim.submit(producer,request){
