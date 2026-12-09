@@ -60,3 +60,48 @@ fn explicit_cancel_preserves_other_actor_requests() {
     assert!(!second.is_cancelled());
     assert_eq!(w.dispatch_one(b,&Cancellation::default()),Ok(Some(vec![2])));
 }
+
+#[test]
+fn draining_closes_admission_but_preserves_accepted_work(){
+    let mut w=Worker::new([1;16],2,3,2).unwrap();
+    let a=w.register(Box::new(|b,_|Ok(b.to_vec()))).unwrap();
+    w.send(a,Message{request:Some(1),bytes:vec![1]}).unwrap();
+    w.send(a,Message{request:None,bytes:vec![2]}).unwrap();
+    assert!(!w.is_draining());
+    assert!(!w.is_drained());
+    w.begin_drain();
+    w.begin_drain();
+    assert!(w.is_draining());
+    assert!(!w.is_drained());
+    assert_eq!(w.register(Box::new(|_,_|Ok(vec![]))),Err(Error::NotRunning));
+    assert_eq!(w.send(a,Message{request:Some(2),bytes:vec![]}),Err(Error::NotRunning));
+    assert_eq!(w.dispatch_one(a,&Cancellation::default()),Ok(Some(vec![1])));
+    assert!(!w.is_drained());
+    assert_eq!(w.dispatch_one(a,&Cancellation::default()),Ok(Some(vec![2])));
+    assert!(w.is_drained());
+    assert_eq!(w.dispatch_one(a,&Cancellation::default()),Ok(None));
+}
+#[test]
+fn draining_empty_payload_and_explicit_cancellation(){
+    let mut w=Worker::new([1;16],2,2,2).unwrap();
+    let a=w.register(Box::new(|b,_|Ok(b.to_vec()))).unwrap();
+    let b=w.register(Box::new(|b,_|Ok(b.to_vec()))).unwrap();
+    w.send(a,Message{request:Some(1),bytes:vec![]}).unwrap();
+    w.send(b,Message{request:None,bytes:vec![]}).unwrap();
+    let token=w.cancellation(a,1).unwrap();
+    w.begin_drain();
+    w.cancel_request(a,1).unwrap();
+    assert!(token.is_cancelled());
+    assert!(!w.is_drained());
+    w.stop(b).unwrap();
+    assert!(w.is_drained());
+    assert_eq!(w.send(a,Message{request:None,bytes:vec![]}),Err(Error::NotRunning));
+}
+#[test]
+fn empty_worker_drains_without_registration(){
+    let mut w=Worker::new([1;16],1,1,1).unwrap();
+    assert!(!w.is_drained());
+    w.begin_drain();
+    assert!(w.is_drained());
+    assert_eq!(w.register(Box::new(|_,_|Ok(vec![]))),Err(Error::NotRunning));
+}

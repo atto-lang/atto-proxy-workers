@@ -36,5 +36,8 @@ pub fn receive_leased(&mut self,a:ActorRef)->Result<Option<ReceivedMessage>,Erro
 pub fn complete(&mut self,a:ActorRef,r:u64)->Result<(),Error>{self.actor(a)?;match self.pending.get(&r){Some((owner,State::Running)) if *owner==a=>{},Some((owner,State::Queued)) if *owner==a=>return Err(Error::NotRunning),_=>return Err(Error::Missing)}self.pending.remove(&r);Ok(())}
 pub fn cancel(&mut self,a:ActorRef,r:u64)->Result<(),Error>{self.actor(a)?;if self.pending.get(&r).map(|v|v.0)!=Some(a){return Err(Error::Missing)}self.pending.remove(&r);let q=&mut self.actor(a)?.queue;let bytes=q.iter().filter(|m|m.request==Some(r)).map(|m|m.bytes.len()).sum::<usize>();let capacity=q.iter().filter(|m|m.request==Some(r)).map(|m|m.bytes.capacity()).sum::<usize>();q.retain(|m|m.request!=Some(r));self.queued_bytes-=bytes;self.queued_capacity-=capacity;Ok(())}
 pub fn stop(&mut self,a:ActorRef)->Result<(),Error>{self.actor(a)?;if let Some(actor)=self.actors.remove(&a.id){self.queued_bytes-=actor.queue.iter().map(|m|m.bytes.len()).sum::<usize>();self.queued_capacity-=actor.queue.iter().map(|m|m.bytes.capacity()).sum::<usize>();}self.pending.retain(|_,v|v.0!=a);Ok(())}
+pub(crate) fn has_outstanding_work(&self)->bool{
+    !self.pending.is_empty() || self.actors.values().any(|actor|!actor.queue.is_empty())
+}
 pub fn counts(&self)->(usize,usize){(self.actors.len(),self.pending.len())}
 }
