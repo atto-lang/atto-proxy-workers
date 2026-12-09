@@ -77,21 +77,37 @@ impl Destination {
 
     /// Deletes retained reference effects only after an authenticated source
     /// grant. The operator must have authorized payload retention deletion.
+    /// This all-or-nothing API admits at most 256 new sequence identities.
     pub fn apply_retirement(&mut self,through:i64,secret:&[u8;32],tag:&[u8;32])->Result<bool>{
-        if !self.policy.matches_key(secret)||!crate::receipt::verify_retirement(secret,&self.policy.source,&self.policy.destination,through,tag){return Ok(false);}
+        Ok(self.apply_retirement_inner(through,secret,tag,false)?.is_some())
+    }
+
+    /// Recover older large retirement grants in bounded chunks. The grant
+    /// authorizes an upper bound; return the actual committed floor, not the
+    /// requested target. Repeat until the target is reached. Acknowledge only
+    /// via retirement_acknowledgement, which reads the durable floor.
+    pub fn apply_retirement_batch(&mut self,through:i64,secret:&[u8;32],tag:&[u8;32])->Result<Option<i64>>{
+        self.apply_retirement_inner(through,secret,tag,true)
+    }
+
+    fn apply_retirement_inner(&mut self,through:i64,secret:&[u8;32],tag:&[u8;32],partial:bool)->Result<Option<i64>>{
+        if !self.policy.matches_key(secret)||!crate::receipt::verify_retirement(secret,&self.policy.source,&self.policy.destination,through,tag){return Ok(None);}
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::checkpoint::guard_live_handle(&tx,self.checked)?;
         let (enabled,floor)=Self::retirement_state(&tx)?;
-        if !enabled||through<floor{return Ok(false);}
+        if !enabled||through<floor{return Ok(None);}
+        let limit=floor.saturating_add(256);
+        if !partial && through>limit {return Ok(None);}
+        let through=through.min(limit);
         if through>floor{
             let end=format!("seq:{through:019}");
             let (rows,bytes,pending):(i64,i64,i64)=tx.query_row("SELECT count(*),coalesce(sum(length(CAST(id AS BLOB))+length(payload)+16),0),coalesce(sum(CASE WHEN committed=1 THEN 0 ELSE 1 END),0) FROM accepted_v2 WHERE id<=?",[&end],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-            if pending!=0 {return Ok(false);}
+            if pending!=0 {return Ok(None);}
             if tx.execute("UPDATE destination_usage SET rows_used=rows_used-?,bytes_used=bytes_used-? WHERE singleton=1 AND rows_used>=? AND bytes_used>=?",params![rows,bytes,rows,bytes])?!=1{return Err(rusqlite::Error::InvalidQuery);}
             if tx.execute("DELETE FROM accepted_v2 WHERE id<=? AND committed=1",[&end])?!=usize::try_from(rows).map_err(|_|rusqlite::Error::InvalidQuery)? {return Err(rusqlite::Error::InvalidQuery);}
             if tx.execute("UPDATE destination_retirement SET floor=? WHERE singleton=1 AND enabled=1 AND floor=?",params![through,floor])?!=1{return Err(rusqlite::Error::InvalidQuery);}
         }
-        tx.commit()?;Ok(true)
+        tx.commit()?;Ok(Some(through))
     }
 
     /// Regenerate the current applied floor acknowledgement after a lost response.
@@ -174,5 +190,50 @@ impl Destination {
         }
         tx.commit()?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod bounded_retirement_tests {
+    use super::*;
+    #[test]
+    fn cumulative_grant_is_applied_in_bounded_restart_safe_chunks()->Result<()> {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("bounded-retirement.db");
+        let source=[83;32];let dest=[68;32];let secret=[7;32];
+        let mut d=Destination::open(&path,source,dest,&secret,4,1024)?;
+        assert!(d.enable_sequential_retirement()?);
+        // Trusted test issuer simulates an older cumulative grant.
+        let grant=crate::receipt::sign_retirement(&secret,&source,&dest,600);
+        assert!(!d.apply_retirement(600,&secret,&grant)?);
+        assert!(d.apply_retirement_batch(600,&secret,&[0;32])?.is_none());
+        assert_eq!(d.apply_retirement_batch(600,&secret,&grant)?,Some(256));
+        assert_eq!(d.retirement_acknowledgement(&secret)?.unwrap().0,256);
+        drop(d);
+        let mut d=Destination::open(&path,source,dest,&secret,4,1024)?;
+        assert_eq!(d.apply_retirement_batch(600,&secret,&grant)?,Some(512));
+        assert_eq!(d.apply_retirement_batch(600,&secret,&grant)?,Some(600));
+        assert_eq!(d.apply_retirement_batch(600,&secret,&grant)?,Some(600));
+        assert_eq!(d.retirement_acknowledgement(&secret)?.unwrap().0,600);
+        let old=crate::receipt::sign_retirement(&secret,&source,&dest,256);
+        assert!(d.apply_retirement_batch(256,&secret,&old)?.is_none());
+        Ok(())
+    }
+    #[test]
+    fn retirement_chunk_preserves_pending_later_identity()->Result<()> {
+        let source=[83;32];let dest=[68;32];let secret=[7;32];
+        let mut d=Destination::open(":memory:",source,dest,&secret,4,1024)?;
+        assert!(d.enable_sequential_retirement()?);
+        let k="seq:0000000000000000257";
+        let auth=crate::receipt::sign_delivery(&secret,&source,&dest,k,8,1,b"x");
+        assert!(d.install_fence(k,8,1,b"x",&secret,&auth)?);
+        let grant=crate::receipt::sign_retirement(&secret,&source,&dest,300);
+        assert_eq!(d.apply_retirement_batch(300,&secret,&grant)?,Some(256));
+        assert!(d.apply_retirement_batch(300,&secret,&grant)?.is_none());
+        assert_eq!(d.retirement_acknowledgement(&secret)?.unwrap().0,256);
+        assert!(d.accept(k,8,1,b"x",&secret,&auth)?.is_some());
+        assert_eq!(d.apply_retirement_batch(300,&secret,&grant)?,Some(300));
+        assert!(d.accept(k,8,1,b"x",&secret,&auth)?.is_none());
+        Ok(())
     }
 }
