@@ -1,6 +1,6 @@
 //! Process-local, single-slot supervisor. All operations serialize through
 //! exclusive ownership. References are opaque local capabilities, not wire IDs.
-use crate::{host::{Error,Message},worker::{Worker,ScopedRef,Handler,Cancellation,DrainStatus,PreparedDispatch}};
+use crate::{host::{Error,Message},worker::{Worker,ScopedRef,Handler,Cancellation,DrainStatus,PreparedDispatch,DrainRecovery}};
 use std::{sync::Arc,time::Instant};
 
 #[derive(Clone,Debug)]
@@ -74,6 +74,7 @@ impl Supervisor {
         let a=self.check(r)?;self.worker.stop(a)
     }
     pub fn begin_drain_until(&mut self,deadline:Instant){self.worker.begin_drain_until(deadline);}
+    pub fn drain_recovery(&self)->Option<&DrainRecovery>{self.worker.drain_recovery()}
     pub fn poll_drain(&mut self)->DrainStatus{self.worker.poll_drain()}
     /// Replace only after a terminal boundary, with checked monotonic generation.
     /// The caller must separately arrange durable delivery and destination fencing.

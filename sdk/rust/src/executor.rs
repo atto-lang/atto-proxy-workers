@@ -2,7 +2,7 @@
 //! (including uncollected completion) per worker. The coordinator is exclusive;
 //! mailbox admission and token lookup remain possible during execution.
 use crate::{host::{Error,Message},pool::PoolLimits,supervisor::{Supervisor,SupervisedRef},
-    worker::{Cancellation,DrainStatus,Handler}};
+    worker::{Cancellation,DrainStatus,DrainRecovery,Handler}};
 use std::{collections::BTreeMap,panic::{catch_unwind,AssertUnwindSafe},
     sync::{Arc,Weak,Mutex,atomic::{AtomicBool,Ordering},mpsc::{self,Receiver,SyncSender,TryRecvError,TrySendError,RecvTimeoutError}},thread::{self,JoinHandle},time::{Instant,Duration}};
 
@@ -362,11 +362,17 @@ impl PersistentExecutor{
             },
             ControlCommand::PollDrain{worker}=>Ok(ControlReply::Drain(self.poll_scale_down(&worker)?)),
             ControlCommand::FinishDrain{worker}=>Ok(ControlReply::Drain(self.finish_scale_down(&worker)?)),
+            ControlCommand::DrainRecovery{worker}=>Ok(ControlReply::Recovery(self.drain_recovery(&worker)?)),
         }
     }
     pub fn begin_scale_down(&mut self,r:&ExecutorWorkerRef,deadline:Instant)->EResult<()>{
         // Close admission even during execution; polling/retirement still require idle.
         self.slot(r)?.mailbox()?.begin_drain_until(deadline);Ok(())
+    }
+    /// Query timeout metadata before retiring the worker. This is a bounded
+    /// in-memory snapshot, not a durable journal or replay authorization.
+    pub fn drain_recovery(&self,r:&ExecutorWorkerRef)->EResult<Option<DrainRecovery>>{
+        Ok(self.slot(r)?.idle()?.drain_recovery().cloned())
     }
     pub fn poll_scale_down(&mut self,r:&ExecutorWorkerRef)->EResult<DrainStatus>{
         Ok(self.slot(r)?.idle()?.poll_drain())
@@ -395,11 +401,12 @@ pub enum ControlCommand{
     BeginDrain{worker:ExecutorWorkerRef,deadline:Instant},
     PollDrain{worker:ExecutorWorkerRef},
     FinishDrain{worker:ExecutorWorkerRef},
+    DrainRecovery{worker:ExecutorWorkerRef},
 }
 pub enum ControlReply{
     Snapshot(ExecutorSnapshot),Worker(ExecutorWorkerRef),
     Actor{actor:ExecutorActorRef,producer:Producer},
-    DrainStarted,Drain(DrainStatus),
+    DrainStarted,Drain(DrainStatus),Recovery(Option<DrainRecovery>),
 }
 struct ControlRequest{
     command:ControlCommand,reply:SyncSender<EResult<ControlReply>>,

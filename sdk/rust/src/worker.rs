@@ -1,7 +1,31 @@
 use crate::host::{ActorRef,Host,Error,Message,ReceivedMessage};
-use std::{collections::BTreeMap,sync::{Arc,atomic::{AtomicU8,Ordering}}};
-#[derive(Clone,Default)] pub struct Cancellation(Arc<AtomicU8>);
-impl Cancellation {pub fn cancel(&self){let _=self.0.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire);} pub fn is_cancelled(&self)->bool{self.0.load(Ordering::Acquire)==1} fn finish(&self)->bool{self.0.compare_exchange(0,2,Ordering::AcqRel,Ordering::Acquire).is_ok()}}
+use std::{collections::BTreeMap,sync::{Arc,Mutex,atomic::{AtomicU8,Ordering}},time::Instant};
+#[derive(Clone,Default)]
+pub struct Cancellation{
+    state:Arc<AtomicU8>,
+    deadline:Option<Arc<Mutex<Option<Instant>>>>,
+    parent:Option<Arc<Cancellation>>,
+}
+impl Cancellation{
+    fn scoped(deadline:Arc<Mutex<Option<Instant>>>,parent:Option<Cancellation>)->Self{
+        Self{state:Arc::new(AtomicU8::new(0)),deadline:Some(deadline),parent:parent.map(Arc::new)}
+    }
+    pub fn cancel(&self){
+        let _=self.state.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire);
+    }
+    /// Cooperative deadline observation; no timer thread or forced interruption.
+    pub fn is_cancelled(&self)->bool{
+        if self.state.load(Ordering::Acquire)==0{
+            let expired=self.deadline.as_ref().is_some_and(|d|
+                d.lock().unwrap_or_else(|e|e.into_inner()).is_some_and(|d|Instant::now()>=d));
+            if expired||self.parent.as_ref().is_some_and(|p|p.is_cancelled()){self.cancel();}
+        }
+        self.state.load(Ordering::Acquire)==1
+    }
+    fn finish(&self)->bool{
+        !self.is_cancelled()&&self.state.compare_exchange(0,2,Ordering::AcqRel,Ordering::Acquire).is_ok()
+    }
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)] pub struct ScopedRef {pub session:[u8;16],pub actor:ActorRef}
 pub type Handler=Box<dyn FnMut(&[u8],&Cancellation)->Result<Vec<u8>,Error>+Send>;
 /// Process-local shutdown status, observed between synchronous handler calls.
@@ -24,10 +48,18 @@ impl PreparedDispatch {
         }
     }
 }
-pub struct Worker {session:[u8;16],host:Host,handlers:BTreeMap<ActorRef,Handler>,tokens:BTreeMap<u64,(ActorRef,Cancellation)>,draining:bool,drain_deadline:Option<std::time::Instant>,drain_status:Option<DrainStatus>}
+/// Timeout-only recovery metadata. Running work is indeterminate: external
+/// effects may already have occurred. One-way messages have no replay ID.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct DrainRecovery{
+    pub queued_requests:Vec<(ActorRef,u64)>,
+    pub queued_one_way:usize,
+    pub active:Option<(ActorRef,Option<u64>)>,
+}
+pub struct Worker {session:[u8;16],host:Host,handlers:BTreeMap<ActorRef,Handler>,tokens:BTreeMap<u64,(ActorRef,Cancellation)>,draining:bool,drain_deadline:Option<std::time::Instant>,drain_status:Option<DrainStatus>,deadline_signal:Arc<Mutex<Option<Instant>>>,recovery:Option<DrainRecovery>}
 impl Worker {
 /// Session must be supplied by a trusted authenticated session manager.
-pub fn new(session:[u8;16],actors:usize,queue:usize,pending:usize)->Result<Self,Error>{if session==[0;16]{return Err(Error::Stale)}Ok(Self{session,host:Host::new(actors,queue,pending),handlers:BTreeMap::new(),tokens:BTreeMap::new(),draining:false,drain_deadline:None,drain_status:None})}
+pub fn new(session:[u8;16],actors:usize,queue:usize,pending:usize)->Result<Self,Error>{if session==[0;16]{return Err(Error::Stale)}Ok(Self{session,host:Host::new(actors,queue,pending),handlers:BTreeMap::new(),tokens:BTreeMap::new(),draining:false,drain_deadline:None,drain_status:None,deadline_signal:Arc::new(Mutex::new(None)),recovery:None})}
 /// Irreversibly close admission for this worker instance. Existing work can
 /// still be dispatched, explicitly cancelled, or stopped.
 pub fn begin_drain(&mut self){self.draining=true;}
@@ -36,6 +68,7 @@ pub fn begin_drain(&mut self){self.draining=true;}
 pub fn begin_drain_until(&mut self,deadline:std::time::Instant){
     self.begin_drain();
     self.drain_deadline=Some(self.drain_deadline.map_or(deadline,|old|old.min(deadline)));
+    *self.deadline_signal.lock().unwrap_or_else(|e|e.into_inner())=self.drain_deadline;
 }
 /// Poll at a dispatch boundary. No handler is preempted by this method.
 /// If already quiescent when observed, report graceful completion.
@@ -47,14 +80,23 @@ pub fn poll_drain(&mut self)->DrainStatus{
     let status=if !self.host.has_outstanding_work(){
         DrainStatus::Drained
     }else if self.drain_deadline.is_some_and(|d|std::time::Instant::now()>=d){
-        for (_,token) in self.tokens.values(){token.cancel();}
-        self.tokens.clear();
-        self.host.discard_queued_work();
+        self.record_timeout(None);
         DrainStatus::TimedOut
     }else{return DrainStatus::Draining};
     self.drain_status=Some(status);
     status
 }
+fn record_timeout(&mut self,active:Option<(ActorRef,Option<u64>)>){
+    if self.recovery.is_none(){
+        let (queued_requests,queued_one_way)=self.host.queued_recovery();
+        self.recovery=Some(DrainRecovery{queued_requests,queued_one_way,active});
+    }
+    self.cancel_outstanding_tokens();
+    self.tokens.clear();
+    self.host.discard_queued_work();
+    self.drain_status=Some(DrainStatus::TimedOut);
+}
+pub fn drain_recovery(&self)->Option<&DrainRecovery>{self.recovery.as_ref()}
 /// Fail-closed token finalization after an unexpected dispatch unwind.
 pub(crate) fn cancel_outstanding_tokens(&mut self){
     for (_,token) in self.tokens.values(){token.cancel();}
@@ -72,7 +114,7 @@ pub(crate) fn prepare_dispatch(&mut self,r:ScopedRef,fallback:&Cancellation)->Re
     let Some(message)=self.host.receive_leased(actor)? else{return Ok(None)};
     let token=match message.request(){
         Some(id)=>self.tokens.get(&id).filter(|v|v.0==actor).map(|v|v.1.clone()).expect("admitted request token"),
-        None=>fallback.clone(),
+        None=>Cancellation::scoped(Arc::clone(&self.deadline_signal),Some(fallback.clone())),
     };
     let handler=self.handlers.remove(&actor).expect("registered handler");
     Ok(Some(PreparedDispatch{actor,message,handler,token}))
@@ -81,6 +123,11 @@ pub(crate) fn prepare_dispatch(&mut self,r:ScopedRef,fallback:&Cancellation)->Re
 /// The input lease remains charged through this finalization.
 pub(crate) fn finish_prepared(&mut self,prepared:PreparedDispatch,panicked:bool,result:Result<Vec<u8>,Error>)->Result<Option<Vec<u8>>,Error>{
     let PreparedDispatch{actor,message,handler,token}=prepared;
+    let expired=self.drain_deadline.is_some_and(|d|Instant::now()>=d);
+    if expired{
+        token.cancel();
+        self.record_timeout(Some((actor,message.request())));
+    }
     if panicked{
         token.cancel();
         self.host.stop(actor)?;
@@ -88,8 +135,15 @@ pub(crate) fn finish_prepared(&mut self,prepared:PreparedDispatch,panicked:bool,
         drop(handler);
         return Err(Error::HandlerPanicked)
     }
-    let completed=if message.request().is_some(){token.finish()}else{!token.is_cancelled()};
+    let completed=!expired&&token.finish();
     self.handlers.insert(actor,handler);
+    if expired{return Err(Error::Cancelled)}
+    // If a deadline raced terminalization and cancellation won, preserve
+    // the uncertain active request and all queued work before discarding.
+    if !completed&&self.drain_deadline.is_some_and(|d|Instant::now()>=d){
+        self.record_timeout(Some((actor,message.request())));
+        return Err(Error::Cancelled)
+    }
     if let Some(id)=message.request(){
         if completed{self.host.complete(actor,id)?;}else{self.host.cancel(actor,id)?;}
         self.tokens.remove(&id);
@@ -106,9 +160,13 @@ pub fn is_draining(&self)->bool{self.draining}
 pub fn is_drained(&self)->bool{self.draining && !self.host.has_outstanding_work()}
 fn check(&self,r:ScopedRef)->Result<ActorRef,Error>{if r.session!=self.session{return Err(Error::Stale)}Ok(r.actor)}
 pub fn register(&mut self,h:Handler)->Result<ScopedRef,Error>{if self.draining{return Err(Error::NotRunning)}let actor=self.host.spawn()?;self.handlers.insert(actor,h);Ok(ScopedRef{session:self.session,actor})}
-pub fn send(&mut self,r:ScopedRef,m:Message)->Result<(),Error>{let a=self.check(r)?;if self.draining{return Err(Error::NotRunning)}let id=m.request;self.host.send(a,m)?;if let Some(id)=id{self.tokens.insert(id,(a,Cancellation::default()));}Ok(())}
+pub fn send(&mut self,r:ScopedRef,m:Message)->Result<(),Error>{let a=self.check(r)?;if self.draining{return Err(Error::NotRunning)}let id=m.request;self.host.send(a,m)?;if let Some(id)=id{self.tokens.insert(id,(a,Cancellation::scoped(Arc::clone(&self.deadline_signal),None)));}Ok(())}
 pub fn cancellation(&self,r:ScopedRef,id:u64)->Result<Cancellation,Error>{let a=self.check(r)?;self.tokens.get(&id).filter(|v|v.0==a).map(|v|v.1.clone()).ok_or(Error::Missing)}
-pub fn dispatch_one(&mut self,r:ScopedRef,c:&Cancellation)->Result<Option<Vec<u8>>,Error>{let a=self.check(r)?;if self.poll_drain()==DrainStatus::TimedOut{return Err(Error::NotRunning)}let Some(m)=self.host.receive_leased(a)? else{return Ok(None)};let token=m.request().and_then(|id|self.tokens.remove(&id).map(|v|v.1));let c=token.as_ref().unwrap_or(c);let result=if c.is_cancelled(){Err(Error::Cancelled)}else{match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||self.handlers.get_mut(&a).ok_or(Error::Stale).and_then(|h|h(m.bytes(),c)))){Ok(result)=>result,Err(_)=>{c.cancel();self.host.stop(a)?;self.handlers.remove(&a);self.tokens.retain(|_,v|{if v.0==a{v.1.cancel();false}else{true}});return Err(Error::HandlerPanicked)}}};let completed=if token.is_some(){c.finish()}else{!c.is_cancelled()};if let Some(id)=m.request(){if !completed{self.host.cancel(a,id)?;}else{self.host.complete(a,id)?;}}if !completed{return Err(Error::Cancelled)}let b=result?;if b.len()>crate::MAX{return Err(Error::Limit)}Ok(Some(b))}
+pub fn dispatch_one(&mut self,r:ScopedRef,c:&Cancellation)->Result<Option<Vec<u8>>,Error>{
+    let Some(mut prepared)=self.prepare_dispatch(r,c)? else{return Ok(None)};
+    let (panicked,result)=prepared.run();
+    self.finish_prepared(prepared,panicked,result)
+}
 /// Cancel a queued request and release its mailbox and pending charges immediately.
 /// A running handler must use its cooperative Cancellation token.
 pub fn cancel_request(&mut self,r:ScopedRef,id:u64)->Result<(),Error>{
