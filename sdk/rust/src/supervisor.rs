@@ -28,6 +28,7 @@ impl Supervisor {
         Ok(Self{owner:Arc::new(()),generation:1,session,
             worker:Worker::new(session,limits.actors,limits.queue,limits.pending)?,dispatch_cursor:0})
     }
+    pub(crate) fn cancel_outstanding_tokens(&mut self){self.worker.cancel_outstanding_tokens();}
     pub(crate) fn next_ready_actor(&mut self)->Option<SupervisedRef>{
         let actor=self.worker.next_ready_actor(self.dispatch_cursor)?;
         Some(SupervisedRef{owner:Arc::clone(&self.owner),generation:self.generation,actor})

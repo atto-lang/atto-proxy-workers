@@ -86,7 +86,8 @@ impl WorkerPool {
     /// handler can delay the entire batch and retirement indefinitely.
     pub fn dispatch_ready_batch(&mut self,max_parallel:usize,fallback:&Cancellation)->Vec<DispatchReport>{
         if max_parallel==0{return Vec::new()}
-        let mut ordered:Vec<_>=self.workers.iter_mut().filter(|(id,_)|!self.quarantined.contains(id)).collect();
+        let quarantined=&self.quarantined;
+        let mut ordered:Vec<_>=self.workers.iter_mut().filter(|(id,_)|!quarantined.contains(*id)).collect();
         let pivot=ordered.partition_point(|(id,_)|**id<=self.dispatch_cursor);
         ordered.rotate_left(pivot);
         let mut selected=Vec::new();
@@ -120,7 +121,9 @@ impl WorkerPool {
         // a worker inconsistent. Fence its handles and retain its reservation.
         for report in &reports{
             if report.result==Err(DispatchFailure::WorkerPanicked){
-                self.quarantined.insert(report.actor.worker_id());
+                let id=report.actor.worker_id();
+                self.quarantined.insert(id);
+                if let Some(worker)=self.workers.get_mut(&id){worker.cancel_outstanding_tokens();}
             }
         }
         reports

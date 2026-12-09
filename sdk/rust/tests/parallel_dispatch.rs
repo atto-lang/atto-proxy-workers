@@ -55,11 +55,13 @@ fn unexpected_unwind_fences_worker_and_preserves_reservation(){
     let bomb=Bomb;
     let a=p.register(&w,Box::new(move|_,_|{let _=&bomb;panic!("handler panic")})).unwrap();
     let b=p.register(&other,Box::new(|b,_|Ok(b.to_vec()))).unwrap();
-    p.send(&a,msg(1,1)).unwrap();p.send(&b,msg(1,2)).unwrap();
+    p.send(&a,msg(1,1)).unwrap();p.send(&a,msg(2,3)).unwrap();p.send(&b,msg(1,2)).unwrap();
+    let queued=p.cancellation(&a,2).unwrap();
     let reports=p.dispatch_ready_batch(2,&Cancellation::default());
     assert_eq!(reports[0].result,Err(DispatchFailure::WorkerPanicked));
     assert_eq!(reports[1].result,Ok(Some(vec![2])));
     assert_eq!(p.quarantined_workers(),1);
+    assert!(queued.is_cancelled());
     assert_eq!(p.snapshot().reserved_bytes,128);
     assert_eq!(p.send(&a,msg(2,3)),Err(Error::Stale));
     assert_eq!(p.finish_scale_down(&w),Err(Error::Stale));
