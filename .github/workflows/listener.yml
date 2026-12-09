@@ -214,4 +214,5 @@ jobs:
         with:
           node-version: '22'
       - run: node --experimental-sqlite reference/listener/verify_retirement_budget_crash.mjs
+      - run: node --experimental-sqlite reference/listener/verify_source_retirement_kill.mjs
       - run: cargo test --manifest-path reference/listener/Cargo.toml
