@@ -192,3 +192,56 @@ fn event_driver_collects_all_ready_results_even_with_one_wake_slot(){
     }
     assert_eq!(e.snapshot().outstanding,0);
 }
+
+#[test]
+fn background_scheduler_wakes_for_concurrent_producers(){
+    use atto_proxy::executor::ExecutorEvent;
+    let mut e=executor();let w=e.scale_up().unwrap();let peer=e.scale_up().unwrap();
+    let a=e.register(&w,Box::new(|b,_|Ok(b.to_vec()))).unwrap();
+    let b=e.register(&peer,Box::new(|b,_|Ok(b.to_vec()))).unwrap();
+    let pa=e.producer(&a).unwrap();let pb=e.producer(&b).unwrap();
+    let driver=e.start_background(2,1).unwrap();
+    let x=thread::spawn(move||pa.send(msg(1,1)).unwrap());
+    let z=thread::spawn(move||pb.send(msg(1,2)).unwrap());
+    x.join().unwrap();z.join().unwrap();
+    let mut values=Vec::new();
+    for _ in 0..2{
+        match driver.recv_timeout(Duration::from_secs(5)).unwrap(){
+            ExecutorEvent::Completion(c)=>values.push(c.result.unwrap().unwrap()[0]),
+            other=>panic!("unexpected {other:?}"),
+        }
+    }
+    values.sort();assert_eq!(values,vec![1,2]);
+    let stopped=driver.stop().unwrap();assert!(stopped.buffered.is_empty());
+}
+#[test]
+fn background_stop_preserves_backpressured_completions(){
+    use atto_proxy::executor::ExecutorEvent;
+    let mut e=executor();let w=e.scale_up().unwrap();
+    let a=e.register(&w,Box::new(|b,_|Ok(b.to_vec()))).unwrap();
+    let producer=e.producer(&a).unwrap();
+    for i in 1..=4{producer.send(msg(i,i as u8)).unwrap();}
+    let driver=e.start_background(1,1).unwrap();
+    let first=match driver.recv_timeout(Duration::from_secs(5)).unwrap(){
+        ExecutorEvent::Completion(c)=>c.result.unwrap().unwrap()[0],
+        other=>panic!("unexpected {other:?}"),
+    };
+    let mut stopped=driver.stop().unwrap();
+    let mut values=vec![first];
+    for event in stopped.buffered{
+        match event{ExecutorEvent::Completion(c)=>values.push(c.result.unwrap().unwrap()[0]),other=>panic!("unexpected {other:?}")}
+    }
+    while values.len()<4{values.push(next_event(&mut stopped.executor,1).result.unwrap().unwrap()[0]);}
+    assert_eq!(values,vec![1,2,3,4]);
+}
+#[test]
+fn retired_worker_producer_is_fenced(){
+    let mut e=executor();let w=e.scale_up().unwrap();
+    let a=e.register(&w,Box::new(|b,_|Ok(b.to_vec()))).unwrap();
+    let producer=e.producer(&a).unwrap();
+    e.begin_scale_down(&w,Instant::now()).unwrap();
+    assert_eq!(producer.send(msg(1,1)),Err(ExecutorError::Host(Error::NotRunning)));
+    assert_eq!(e.finish_scale_down(&w),Ok(DrainStatus::Drained));
+    let new=e.scale_up().unwrap();assert_ne!(new.id(),w.id());
+    assert_eq!(producer.send(msg(1,1)),Err(ExecutorError::Host(Error::Stale)));
+}

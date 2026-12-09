@@ -4,7 +4,7 @@
 use crate::{host::{Error,Message},pool::PoolLimits,supervisor::{Supervisor,SupervisedRef},
     worker::{Cancellation,DrainStatus,Handler}};
 use std::{collections::BTreeMap,panic::{catch_unwind,AssertUnwindSafe},
-    sync::{Arc,Mutex,mpsc::{self,Receiver,SyncSender,TryRecvError,TrySendError,RecvTimeoutError}},thread::{self,JoinHandle},time::Instant};
+    sync::{Arc,Weak,Mutex,atomic::{AtomicBool,Ordering},mpsc::{self,Receiver,SyncSender,TryRecvError,TrySendError,RecvTimeoutError}},thread::{self,JoinHandle},time::{Instant,Duration}};
 
 #[derive(Clone,Debug)]
 pub struct ExecutorWorkerRef{owner:Arc<()>,id:u64}
@@ -46,8 +46,34 @@ pub enum ExecutorEvent{
     WorkerError{worker:ExecutorWorkerRef,error:ExecutorError},
     SubmissionErrors(Vec<(ExecutorWorkerRef,ExecutorError)>),
 }
+/// Cloneable, actor-scoped producer. Weak ownership does not keep a retired
+/// worker alive. Admission is serialized by the existing mailbox mutex.
+#[derive(Clone)]
+pub struct Producer{
+    supervisor:Weak<Mutex<Supervisor>>,open:Arc<AtomicBool>,
+    actor:SupervisedRef,wake:SyncSender<()>,
+}
+impl Producer{
+    pub fn send(&self,message:Message)->EResult<()>{
+        let shared=self.supervisor.upgrade().ok_or(Error::Stale)?;
+        {
+            let mut worker=shared.lock().map_err(|_|ExecutorError::Quarantined)?;
+            if !self.open.load(Ordering::Acquire){return Err(Error::Stale.into())}
+            worker.send(&self.actor,message)?;
+        }
+        // Publish admission before notification; full means a wake is pending.
+        let _=self.wake.try_send(());
+        Ok(())
+    }
+    pub fn cancellation(&self,request:u64)->EResult<Cancellation>{
+        let shared=self.supervisor.upgrade().ok_or(Error::Stale)?;
+        let worker=shared.lock().map_err(|_|ExecutorError::Quarantined)?;
+        if !self.open.load(Ordering::Acquire){return Err(Error::Stale.into())}
+        Ok(worker.cancellation(&self.actor,request)?)
+    }
+}
 struct Slot{
-    supervisor:Arc<Mutex<Supervisor>>,
+    supervisor:Arc<Mutex<Supervisor>>,open:Arc<AtomicBool>,
     tx:Option<SyncSender<Command>>,rx:Receiver<Completion>,
     thread:Option<JoinHandle<()>>,state:State,
 }
@@ -86,7 +112,7 @@ impl Slot{
                 if !publisher.publish(Completion{actor:command.actor,result})||fatal{break}
             }
         }).map_err(|_|ExecutorError::SpawnFailed)?;
-        Ok(Self{supervisor,tx:Some(tx),rx,thread:Some(thread),state:State::Idle})
+        Ok(Self{supervisor,open:Arc::new(AtomicBool::new(true)),tx:Some(tx),rx,thread:Some(thread),state:State::Idle})
     }
     fn mailbox(&self)->EResult<std::sync::MutexGuard<'_,Supervisor>>{
         if self.state==State::Quarantined{return Err(ExecutorError::Quarantined)}
@@ -101,6 +127,7 @@ impl Slot{
     }
     fn quarantine(&mut self){
         self.state=State::Quarantined;
+        self.open.store(false,Ordering::Release);
         // Called only when no worker command can still hold the lock (completed
         // fatal result or disconnected channel).
         match self.supervisor.lock(){
@@ -113,6 +140,11 @@ impl Drop for Slot{
     fn drop(&mut self){
         // At most one completion may be produced; the channel remains alive
         // and has capacity one. No join waits for a consumer to read a result.
+        // Linearize admission closure with producer send before joining.
+        {
+            let _guard=self.supervisor.lock().unwrap_or_else(|e|e.into_inner());
+            self.open.store(false,Ordering::Release);
+        }
         drop(self.tx.take());
         if let Some(thread)=self.thread.take(){let _=thread.join();}
     }
@@ -155,6 +187,12 @@ impl PersistentExecutor{
         let actor=self.slot(r)?.idle()?.register(h)?;
         Ok(ExecutorActorRef{worker:r.clone(),actor})
     }
+    pub fn producer(&self,r:&ExecutorActorRef)->EResult<Producer>{
+        let slot=self.slot(&r.worker)?;
+        if slot.state==State::Quarantined{return Err(ExecutorError::Quarantined)}
+        Ok(Producer{supervisor:Arc::downgrade(&slot.supervisor),open:Arc::clone(&slot.open),
+            actor:r.actor.clone(),wake:self.wake_tx.clone()})
+    }
     pub fn send(&mut self,r:&ExecutorActorRef,m:Message)->EResult<()>{
         self.slot(&r.worker)?.mailbox()?.send(&r.actor,m)?;Ok(())
     }
@@ -172,7 +210,17 @@ impl PersistentExecutor{
     pub fn try_start(&mut self,r:&ExecutorWorkerRef,fallback:&Cancellation)->EResult<bool>{
         let id=self.id(r)?;
         let slot=self.slots.get_mut(&id).ok_or(Error::Stale)?;
-        let actor={let mut worker=slot.idle()?;worker.next_ready_actor()};
+        let actor={
+            match slot.idle(){
+                Ok(mut worker)=>Ok(worker.next_ready_actor()),
+                Err(e)=>Err(e),
+            }
+        };
+        let actor=match actor{
+            Ok(a)=>a,
+            Err(ExecutorError::Quarantined)=>{slot.quarantine();return Err(ExecutorError::Quarantined)},
+            Err(e)=>return Err(e),
+        };
         let Some(actor)=actor else{return Ok(false)};
         let command=Command{actor:ExecutorActorRef{worker:r.clone(),actor},fallback:fallback.clone()};
         match slot.tx.as_ref().ok_or(ExecutorError::Disconnected)?.try_send(command){
@@ -253,6 +301,40 @@ impl PersistentExecutor{
             }
         }
     }
+    /// Transfer the coordinator to a dedicated thread. Producers must be
+    /// obtained before starting. A fixed result channel plus at most one
+    /// coordinator-held event bounds completion backlog; no pump while full.
+    pub fn start_background(self,max_outstanding:usize,result_capacity:usize)->EResult<RunningExecutor>{
+        if max_outstanding==0||result_capacity==0||max_outstanding>self.limits.max_workers||
+            result_capacity>self.limits.max_workers{return Err(Error::Limit.into())}
+        let wake=self.wake_tx.clone();
+        let stop=Arc::new(AtomicBool::new(false));
+        let stop_thread=Arc::clone(&stop);
+        let (results,rx)=mpsc::sync_channel(result_capacity);
+        let thread=thread::Builder::new().spawn(move||{
+            let mut executor=self;
+            let fallback=Cancellation::default();
+            let mut pending=None;
+            loop{
+                if stop_thread.load(Ordering::Acquire){break}
+                if pending.is_none(){
+                    pending=executor.wait_next(max_outstanding,&fallback,Instant::now());
+                }
+                if let Some(event)=pending.take(){
+                    match results.try_send(event){
+                        Ok(())=>continue,
+                        Err(TrySendError::Full(event))=>pending=Some(event),
+                        Err(TrySendError::Disconnected(event))=>{pending=Some(event);break}
+                    }
+                }
+                // A producer, completion, consumer credit, or stop request
+                // publishes its state before sending a coalescing wake.
+                if executor.wake_rx.recv().is_err(){break}
+            }
+            (executor,pending)
+        }).map_err(|_|ExecutorError::SpawnFailed)?;
+        Ok(RunningExecutor{stop,wake,rx,thread:Some(thread)})
+    }
     pub fn begin_scale_down(&mut self,r:&ExecutorWorkerRef,deadline:Instant)->EResult<()>{
         self.slot(r)?.idle()?.begin_drain_until(deadline);Ok(())
     }
@@ -267,5 +349,45 @@ impl PersistentExecutor{
         if !matches!(status,DrainStatus::Drained|DrainStatus::TimedOut){return Err(Error::NotRunning.into())}
         drop(self.slots.remove(&id));
         Ok(status)
+    }
+}
+
+/// The coordinator has stopped, but the executor, admitted work, and all
+/// already-collected events are returned to the owner rather than discarded.
+pub struct StoppedExecutor{
+    pub executor:PersistentExecutor,
+    pub buffered:Vec<ExecutorEvent>,
+}
+pub struct RunningExecutor{
+    stop:Arc<AtomicBool>,wake:SyncSender<()>,rx:Receiver<ExecutorEvent>,
+    thread:Option<JoinHandle<(PersistentExecutor,Option<ExecutorEvent>)>>,
+}
+impl RunningExecutor{
+    pub fn recv_timeout(&self,timeout:Duration)->Result<ExecutorEvent,RecvTimeoutError>{
+        let event=self.rx.recv_timeout(timeout)?;
+        let _=self.wake.try_send(());
+        Ok(event)
+    }
+    pub fn request_stop(&self){
+        self.stop.store(true,Ordering::Release);
+        let _=self.wake.try_send(());
+    }
+    /// Stops scheduling, not worker execution or producer admission. The
+    /// returned executor may be drained, restarted, or otherwise managed.
+    pub fn stop(mut self)->EResult<StoppedExecutor>{
+        self.request_stop();
+        let (executor,pending)=self.thread.take().ok_or(ExecutorError::Disconnected)?
+            .join().map_err(|_|ExecutorError::WorkerPanicked)?;
+        let mut buffered:Vec<_>=self.rx.try_iter().collect();
+        buffered.extend(pending);
+        Ok(StoppedExecutor{executor,buffered})
+    }
+}
+impl Drop for RunningExecutor{
+    fn drop(&mut self){
+        self.request_stop();
+        // Dropping the returned executor joins worker threads. A
+        // non-cooperative handler can delay this; explicit stop returns it.
+        if let Some(thread)=self.thread.take(){let _=thread.join();}
     }
 }
