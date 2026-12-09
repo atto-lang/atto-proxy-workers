@@ -38,6 +38,14 @@ pub fn poll_drain(&mut self)->DrainStatus{
     self.drain_status=Some(status);
     status
 }
+/// Fail-closed token finalization after an unexpected dispatch unwind.
+pub(crate) fn cancel_outstanding_tokens(&mut self){
+    for (_,token) in self.tokens.values(){token.cancel();}
+}
+pub(crate) fn next_ready_actor(&mut self,after:u64)->Option<ScopedRef>{
+    if self.poll_drain()==DrainStatus::TimedOut{return None}
+    self.host.next_ready_actor(after).map(|actor|ScopedRef{session:self.session,actor})
+}
 pub(crate) fn set_byte_budget(&mut self,bytes:usize)->Result<(),Error>{self.host.set_byte_budget(bytes)}
 pub fn is_draining(&self)->bool{self.draining}
 /// Dispatch is synchronous and exclusively borrows the worker, so this can
