@@ -217,6 +217,14 @@ jobs:
           test ! -s "$RUNNER_TEMP/retirement-watermark.err"
           cat "$RUNNER_TEMP/retirement-watermark.txt"
           printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat sat sat sat sat sat | diff - "$RUNNER_TEMP/retirement-watermark.txt"
+      - name: Prove retirement accounting induction (abstract)
+        run: |
+          set -euo pipefail
+          test "$(git hash-object conformance/formal/retirement_accounting_induction.smt2)" = 6bbe97236f7392268187081de28138b4f7d4ae80
+          timeout 30s z3 -smt2 conformance/formal/retirement_accounting_induction.smt2 > "$RUNNER_TEMP/retirement-accounting.txt" 2> "$RUNNER_TEMP/retirement-accounting.err"
+          test ! -s "$RUNNER_TEMP/retirement-accounting.err"
+          cat "$RUNNER_TEMP/retirement-accounting.txt"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat sat sat sat sat sat sat | diff - "$RUNNER_TEMP/retirement-accounting.txt"
       - run: node conformance/formal/retirement-byte-budget.mjs
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
