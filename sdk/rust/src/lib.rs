@@ -11,3 +11,5 @@ pub mod host;
 pub mod worker;
 
 pub mod epoch_gate;
+
+pub mod supervisor;
