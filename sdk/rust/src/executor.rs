@@ -17,7 +17,7 @@ pub enum ExecutorError{Host(Error),Busy,Quarantined,SpawnFailed,Disconnected,Wor
 impl From<Error> for ExecutorError{fn from(e:Error)->Self{Self::Host(e)}}
 type EResult<T>=Result<T,ExecutorError>;
 #[derive(Debug)]
-pub struct Completion{pub actor:ExecutorActorRef,pub result:EResult<Option<Vec<u8>>>}
+pub struct Completion{pub actor:ExecutorActorRef,pub request:Option<u64>,pub result:EResult<Option<Vec<u8>>>}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct ExecutorSnapshot{pub workers:usize,pub outstanding:usize,pub quarantined:usize,pub reserved_bytes:usize}
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -54,6 +54,11 @@ pub struct Producer{
     actor:SupervisedRef,wake:SyncSender<()>,
 }
 impl Producer{
+    /// Correlate actual dequeued request and opaque actor identity. A result
+    /// lacking a request ID cannot authorize settlement of a durable attempt.
+    pub fn matches_completion(&self,request:u64,completion:&Completion)->bool{
+        completion.request==Some(request)&&self.actor.same_actor(&completion.actor.actor)
+    }
     pub fn send(&self,message:Message)->EResult<()>{
         let shared=self.supervisor.upgrade().ok_or(Error::Stale)?;
         {
@@ -86,12 +91,14 @@ impl Slot{
         let thread=thread::Builder::new().spawn(move||{
             let publisher=Publisher{results:Some(results),wake};
             while let Ok(command)=commands.recv(){
+                let mut request=None;
                 let result=catch_unwind(AssertUnwindSafe(||{
                     let prepared={
                         let mut worker=shared.lock().map_err(|_|ExecutorError::Quarantined)?;
                         worker.prepare_selected(&command.actor.actor,&command.fallback)?
                     };
                     let Some(mut prepared)=prepared else{return Ok(None)};
+                    request=prepared.request();
                     // No supervisor mutex is held while user code executes.
                     let (panicked,result)=prepared.run();
                     let mut worker=shared.lock().map_err(|_|ExecutorError::Quarantined)?;
@@ -109,7 +116,7 @@ impl Slot{
                     }
                 };
                 let fatal=matches!(result,Err(ExecutorError::WorkerPanicked|ExecutorError::Quarantined));
-                if !publisher.publish(Completion{actor:command.actor,result})||fatal{break}
+                if !publisher.publish(Completion{actor:command.actor,request,result})||fatal{break}
             }
         }).map_err(|_|ExecutorError::SpawnFailed)?;
         Ok(Self{supervisor,open:Arc::new(AtomicBool::new(true)),tx:Some(tx),rx,thread:Some(thread),state:State::Idle})
