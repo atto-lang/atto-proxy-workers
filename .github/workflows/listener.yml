@@ -209,6 +209,14 @@ jobs:
           cat /tmp/atto-writer-authority.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-writer-authority.txt").read_text().split() == ["unsat"]*8 + ["sat"]*4'
       - run: node conformance/formal/bounded-destination-retirement.mjs
+      - name: Prove retirement watermark induction (abstract)
+        run: |
+          set -euo pipefail
+          test "$(git hash-object conformance/formal/retirement_watermark_induction.smt2)" = 441611758084470c26e7eeb8c8217086f3bdb817
+          timeout 30s z3 -smt2 conformance/formal/retirement_watermark_induction.smt2 > "$RUNNER_TEMP/retirement-watermark.txt" 2> "$RUNNER_TEMP/retirement-watermark.err"
+          test ! -s "$RUNNER_TEMP/retirement-watermark.err"
+          cat "$RUNNER_TEMP/retirement-watermark.txt"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat sat sat sat sat sat | diff - "$RUNNER_TEMP/retirement-watermark.txt"
       - run: node conformance/formal/retirement-byte-budget.mjs
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
