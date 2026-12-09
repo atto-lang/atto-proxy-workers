@@ -209,4 +209,5 @@ jobs:
           cat /tmp/atto-writer-authority.txt
           python3 -c 'from pathlib import Path; assert Path("/tmp/atto-writer-authority.txt").read_text().split() == ["unsat"]*8 + ["sat"]*4'
       - run: node conformance/formal/bounded-destination-retirement.mjs
+      - run: node conformance/formal/retirement-byte-budget.mjs
       - run: cargo test --manifest-path reference/listener/Cargo.toml
