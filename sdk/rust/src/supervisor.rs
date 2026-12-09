@@ -27,6 +27,7 @@ impl Supervisor {
         Ok(Self{owner:Arc::new(()),generation:1,session,
             worker:Worker::new(session,limits.actors,limits.queue,limits.pending)?})
     }
+    pub(crate) fn set_byte_budget(&mut self,bytes:usize)->Result<(),Error>{self.worker.set_byte_budget(bytes)}
     pub fn generation(&self)->u64{self.generation}
     fn check(&self,r:&SupervisedRef)->Result<ScopedRef,Error>{
         if !Arc::ptr_eq(&self.owner,&r.owner)||r.generation!=self.generation{
