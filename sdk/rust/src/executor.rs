@@ -50,10 +50,23 @@ pub enum ExecutorEvent{
 /// worker alive. Admission is serialized by the existing mailbox mutex.
 #[derive(Clone)]
 pub struct Producer{
+    worker_id:u64,
     supervisor:Weak<Mutex<Supervisor>>,open:Arc<AtomicBool>,
     actor:SupervisedRef,wake:SyncSender<()>,
 }
 impl Producer{
+    /// Correlation identity only, not an authorization credential. The
+    /// trusted caller must never reuse an executor session across incarnations.
+    /// Prefix (session, worker, request) identifies the worker-wide request.
+    pub fn durable_binding(&self,request:u64)->[u8;56]{
+        let (session,actor,actor_generation,supervisor_generation)=self.actor.durable_parts();
+        let mut out=[0;56];
+        out[..16].copy_from_slice(&session);
+        for (i,value) in [self.worker_id,request,actor,actor_generation,supervisor_generation].iter().enumerate(){
+            out[16+i*8..24+i*8].copy_from_slice(&value.to_be_bytes());
+        }
+        out
+    }
     /// Correlate actual dequeued request and opaque actor identity. A result
     /// lacking a request ID cannot authorize settlement of a durable attempt.
     pub fn matches_completion(&self,request:u64,completion:&Completion)->bool{
@@ -197,7 +210,7 @@ impl PersistentExecutor{
     pub fn producer(&self,r:&ExecutorActorRef)->EResult<Producer>{
         let slot=self.slot(&r.worker)?;
         if slot.state==State::Quarantined{return Err(ExecutorError::Quarantined)}
-        Ok(Producer{supervisor:Arc::downgrade(&slot.supervisor),open:Arc::clone(&slot.open),
+        Ok(Producer{worker_id:r.worker.id,supervisor:Arc::downgrade(&slot.supervisor),open:Arc::clone(&slot.open),
             actor:r.actor.clone(),wake:self.wake_tx.clone()})
     }
     pub fn send(&mut self,r:&ExecutorActorRef,m:Message)->EResult<()>{

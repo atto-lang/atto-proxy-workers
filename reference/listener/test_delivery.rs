@@ -967,7 +967,9 @@ fn worker_bridge_reopen_and_reassignment_respects_existing_lease() -> Result<()>
     let w=executor.scale_up().unwrap();
     let a=executor.register(&w,Box::new(|v,_|Ok(v.to_vec()))).unwrap();
     let producer=executor.producer(&a).unwrap();
-    let attempt=claim.submit(&producer,1).unwrap();
+    let attempt=match inbox.submit_worker_claim(claim,&producer,1,0)?{
+        atto_listener_reference::BoundSubmission::Admitted(a)=>a,_=>panic!("binding rejected")
+    };
     match executor.wait_next(1,&Cancellation::default(),Instant::now()+Duration::from_secs(5)){
         Some(ExecutorEvent::Completion(c))=>{
             assert!(attempt.matches_completion(&c));assert_eq!(c.result,Ok(Some(b"payload".to_vec())));
@@ -995,7 +997,7 @@ fn worker_bridge_reopen_and_reassignment_respects_existing_lease() -> Result<()>
 #[test]
 fn worker_bridge_rejects_unrelated_completion_and_failed_admission_keeps_lease() -> Result<()> {
     use atto_listener_reference::AttemptState as S;
-    use atto_proxy::{executor::{PersistentExecutor,ExecutorEvent,ExecutorError},pool::PoolLimits,supervisor::WorkerLimits,worker::Cancellation,host::Error};
+    use atto_proxy::{executor::{PersistentExecutor,ExecutorEvent},pool::PoolLimits,supervisor::WorkerLimits,worker::Cancellation};
     use std::time::{Instant,Duration};
     let mut inbox=Inbox::open(":memory:")?;
     assert!(inbox.admit("a",b"a")?);assert!(inbox.admit("b",b"b")?);
@@ -1005,7 +1007,10 @@ fn worker_bridge_rejects_unrelated_completion_and_failed_admission_keeps_lease()
     let a=executor.register(&w1,Box::new(|v,_|Ok(v.to_vec()))).unwrap();
     let b=executor.register(&w2,Box::new(|v,_|Ok(v.to_vec()))).unwrap();
     let p=executor.producer(&a).unwrap();let q=executor.producer(&b).unwrap();
-    let attempt=inbox.claim_for_worker("a",0,10)?.unwrap().submit(&p,1).unwrap();
+    let claim=inbox.claim_for_worker("a",0,10)?.unwrap();
+    let attempt=match inbox.submit_worker_claim(claim,&p,1,0)?{
+        atto_listener_reference::BoundSubmission::Admitted(a)=>a,_=>panic!("binding rejected")
+    };
     q.send(atto_proxy::host::Message{request:Some(1),bytes:vec![2]}).unwrap();
     let c=Cancellation::default();assert_eq!(executor.try_start(&w2,&c),Ok(true));
     // Only the second worker was dispatched manually; ceiling one prevents
@@ -1014,8 +1019,37 @@ fn worker_bridge_rejects_unrelated_completion_and_failed_admission_keeps_lease()
         Some(ExecutorEvent::Completion(c))=>assert!(!attempt.matches_completion(&c)),
         other=>panic!("unexpected {other:?}")
     }
-    let failed=inbox.claim_for_worker("b",0,10)?.unwrap().submit(&p,1).err().unwrap();
-    assert_eq!(failed.error,ExecutorError::Host(Error::Duplicate));
-    assert_eq!(inbox.inspect_worker_attempt(&failed.key,failed.epoch,1)?,Some(S::Live));
+    let claim=inbox.claim_for_worker("b",0,10)?.unwrap();let epoch=claim.epoch();
+    assert!(matches!(inbox.submit_worker_claim(claim,&p,1,0)?,atto_listener_reference::BoundSubmission::Rejected));
+    assert_eq!(inbox.inspect_worker_attempt("b",epoch,1)?,Some(S::Live));
+    assert_eq!(inbox.worker_binding("b",epoch)?,None);
+    Ok(())
+}
+
+#[test]
+fn worker_binding_survives_reopen_and_rejects_expired_claim() -> Result<()>{
+    use atto_listener_reference::BoundSubmission as B;
+    use atto_proxy::{executor::PersistentExecutor,pool::PoolLimits,supervisor::WorkerLimits};
+    let dir=tempfile::tempdir().unwrap();let path=dir.path().join("binding.db");
+    let mut db=Inbox::open(&path)?;
+    assert!(db.admit("a",b"a")?);assert!(db.admit("b",b"b")?);
+    let mut e=PersistentExecutor::new([7;16],PoolLimits{max_workers:1,
+        worker:WorkerLimits{actors:1,queue:1,pending:1},bytes_per_worker:64,max_reserved_bytes:64}).unwrap();
+    let w=e.scale_up().unwrap();let a=e.register(&w,Box::new(|v,_|Ok(v.to_vec()))).unwrap();
+    let p=e.producer(&a).unwrap();
+    let claim=db.claim_for_worker("a",0,10)?.unwrap();let epoch=claim.epoch();
+    assert!(matches!(db.submit_worker_claim(claim,&p,1,0)?,B::Admitted(_)));
+    let late=db.claim_for_worker("b",0,10)?.unwrap();let late_epoch=late.epoch();
+    drop(db);let mut db=Inbox::open(&path)?;
+    assert_eq!(db.worker_binding("a",epoch)?,Some(p.durable_binding(1)));
+    assert!(matches!(db.submit_worker_claim(late,&p,2,10)?,B::Rejected));
+    assert_eq!(db.worker_binding("b",late_epoch)?,None);
+    assert_eq!(db.recover_expired_batch(10,2)?,Some(2));
+    let new=db.claim_for_worker("a",1010,10)?.unwrap();let next=new.epoch();
+    // The first request still occupies the local mailbox; a failed send
+    // must leave the newly committed binding for conservative recovery.
+    assert!(matches!(db.submit_worker_claim(new,&p,3,1010)?,B::LocalRejected(_)));
+    assert_eq!(db.worker_binding("a",epoch)?,None);
+    assert_eq!(db.worker_binding("a",next)?,Some(p.durable_binding(3)));
     Ok(())
 }

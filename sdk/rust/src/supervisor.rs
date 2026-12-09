@@ -13,6 +13,9 @@ impl SupervisedRef {
     pub(crate) fn same_actor(&self,other:&Self)->bool{
         Arc::ptr_eq(&self.owner,&other.owner)&&self.generation==other.generation&&self.actor==other.actor
     }
+    pub(crate) fn durable_parts(&self)->([u8;16],u64,u64,u64){
+        (self.actor.session,self.actor.actor.id,self.actor.actor.generation,self.generation)
+    }
     pub fn generation(&self)->u64 { self.generation }
 }
 
