@@ -38,6 +38,13 @@ pub fn cancel(&mut self,a:ActorRef,r:u64)->Result<(),Error>{self.actor(a)?;if se
 pub fn stop(&mut self,a:ActorRef)->Result<(),Error>{self.actor(a)?;if let Some(actor)=self.actors.remove(&a.id){self.queued_bytes-=actor.queue.iter().map(|m|m.bytes.len()).sum::<usize>();self.queued_capacity-=actor.queue.iter().map(|m|m.bytes.capacity()).sum::<usize>();}self.pending.retain(|_,v|v.0!=a);Ok(())}
 /// Worker-only boundary operation: no handler can be executing while the
 /// worker holds exclusive access. Preserve actor identities and request watermark.
+pub(crate) fn queued_recovery(&self)->(Vec<(ActorRef,u64)>,usize){
+    let requests=self.pending.iter().filter_map(|(&id,&(actor,state))|
+        (state==State::Queued).then_some((actor,id))).collect();
+    let one_way=self.actors.values().flat_map(|a|a.queue.iter())
+        .filter(|m|m.request.is_none()).count();
+    (requests,one_way)
+}
 pub(crate) fn discard_queued_work(&mut self){
     for actor in self.actors.values_mut(){actor.queue.clear();}
     self.pending.clear();

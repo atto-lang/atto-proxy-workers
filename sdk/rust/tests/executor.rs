@@ -304,3 +304,88 @@ fn live_drain_closes_admission_while_handler_is_active(){
     assert!(matches!(control_reply(&control,C::FinishDrain{worker:w}),R::Drain(DrainStatus::Drained)));
     driver.stop().unwrap();
 }
+
+#[test]
+fn active_deadline_cancels_and_reports_abandoned_requests(){
+    use atto_proxy::executor::{ControlCommand as C,ControlReply as R,ExecutorEvent};
+    let mut e=executor();let w=e.scale_up().unwrap();
+    let (started,seen)=mpsc::channel();
+    let a=e.register(&w,Box::new(move|_,c|{
+        started.send(()).unwrap();
+        let limit=Instant::now()+Duration::from_secs(5);
+        while !c.is_cancelled(){assert!(Instant::now()<limit);thread::yield_now();}
+        Ok(vec![9])
+    })).unwrap();
+    let p=e.producer(&a).unwrap();
+    p.send(msg(1,1)).unwrap();p.send(msg(2,2)).unwrap();
+    p.send(Message{request:None,bytes:vec![]}).unwrap();
+    let queued=p.cancellation(2).unwrap();
+    let driver=e.start_background(1,1).unwrap();let control=driver.control();
+    seen.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(matches!(control_reply(&control,C::BeginDrain{worker:w.clone(),deadline:Instant::now()}),R::DrainStarted));
+    match driver.recv_timeout(Duration::from_secs(5)).unwrap(){
+        ExecutorEvent::Completion(c)=>assert_eq!(c.result,Err(ExecutorError::Host(Error::Cancelled))),
+        _=>panic!("completion")
+    }
+    assert!(queued.is_cancelled());
+    match control_reply(&control,C::DrainRecovery{worker:w.clone()}){
+        R::Recovery(Some(r))=>{
+            assert_eq!(r.queued_requests.len(),1);
+            assert_eq!(r.queued_requests[0].1,2);
+            assert_eq!(r.queued_one_way,1);
+            assert_eq!(r.active.unwrap().1,Some(1));
+        },_=>panic!("missing recovery report")
+    }
+    assert!(matches!(control_reply(&control,C::FinishDrain{worker:w}),R::Drain(DrainStatus::TimedOut)));
+    driver.stop().unwrap();
+}
+#[test]
+fn one_way_deadline_does_not_cancel_shared_fallback(){
+    let mut e=executor();let w=e.scale_up().unwrap();
+    let (started,seen)=mpsc::channel();
+    let a=e.register(&w,Box::new(move|_,c|{
+        started.send(()).unwrap();
+        let limit=Instant::now()+Duration::from_secs(5);
+        while !c.is_cancelled(){assert!(Instant::now()<limit);thread::yield_now();}
+        Ok(vec![])
+    })).unwrap();
+    e.send(&a,Message{request:None,bytes:vec![]}).unwrap();
+    let fallback=Cancellation::default();
+    assert_eq!(e.try_start(&w,&fallback),Ok(true));
+    seen.recv_timeout(Duration::from_secs(3)).unwrap();
+    e.begin_scale_down(&w,Instant::now()).unwrap();
+    assert_eq!(collect(&mut e,&w).result,Err(ExecutorError::Host(Error::Cancelled)));
+    assert!(!fallback.is_cancelled());
+    let report=e.drain_recovery(&w).unwrap().unwrap();
+    assert_eq!(report.active.unwrap().1,None);
+    assert_eq!(e.finish_scale_down(&w),Ok(DrainStatus::TimedOut));
+}
+#[test]
+fn timeout_report_survives_repeated_poll_and_completed_token_stays_terminal(){
+    let mut e=executor();let w=e.scale_up().unwrap();
+    let a=e.register(&w,Box::new(|v,_|Ok(v.to_vec()))).unwrap();
+    e.send(&a,msg(1,1)).unwrap();
+    let finished=e.cancellation(&a,1).unwrap();
+    assert_eq!(next_event(&mut e,1).result,Ok(Some(vec![1])));
+    e.send(&a,msg(2,2)).unwrap();
+    e.begin_scale_down(&w,Instant::now()).unwrap();
+    assert_eq!(e.poll_scale_down(&w),Ok(DrainStatus::TimedOut));
+    let r=e.drain_recovery(&w).unwrap().unwrap();
+    assert_eq!(r.queued_requests[0].1,2);assert!(r.active.is_none());
+    assert_eq!(e.poll_scale_down(&w),Ok(DrainStatus::TimedOut));
+    assert_eq!(e.drain_recovery(&w).unwrap(),Some(r));
+    assert!(!finished.is_cancelled());
+}
+
+#[test]
+fn retirement_returns_recovery_even_when_it_discovers_expiry(){
+    let mut e=executor();let w=e.scale_up().unwrap();
+    let a=e.register(&w,Box::new(|_,_|panic!("must not execute"))).unwrap();
+    e.send(&a,msg(1,1)).unwrap();
+    e.begin_scale_down(&w,Instant::now()).unwrap();
+    let retired=e.finish_scale_down_with_recovery(&w).unwrap();
+    assert_eq!(retired.status,DrainStatus::TimedOut);
+    assert_eq!(retired.recovery.unwrap().queued_requests[0].1,1);
+    assert_eq!(e.snapshot().reserved_bytes,0);
+    assert_eq!(e.send(&a,msg(2,2)),Err(ExecutorError::Host(Error::Stale)));
+}
