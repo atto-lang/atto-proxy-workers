@@ -245,3 +245,62 @@ fn retired_worker_producer_is_fenced(){
     let new=e.scale_up().unwrap();assert_ne!(new.id(),w.id());
     assert_eq!(producer.send(msg(1,1)),Err(ExecutorError::Host(Error::Stale)));
 }
+
+fn control_reply(control:&atto_proxy::executor::ControlHandle,command:atto_proxy::executor::ControlCommand)->atto_proxy::executor::ControlReply{
+    control.try_submit(command).unwrap().recv_timeout(Duration::from_secs(5)).unwrap().unwrap()
+}
+#[test]
+fn live_scale_up_register_dispatch_and_retire(){
+    use atto_proxy::executor::{ControlCommand as C,ControlReply as R,ExecutorEvent};
+    let e=executor();
+    let driver=e.start_background(2,1).unwrap();let control=driver.control();
+    let w=match control_reply(&control,C::ScaleUp){R::Worker(w)=>w,_=>panic!("worker reply")};
+    let producer=match control_reply(&control,C::Register{worker:w.clone(),handler:Box::new(|v,_|Ok(v.to_vec()))}){
+        R::Actor{producer,..}=>producer,_=>panic!("actor reply")
+    };
+    producer.send(msg(1,7)).unwrap();
+    match driver.recv_timeout(Duration::from_secs(5)).unwrap(){
+        ExecutorEvent::Completion(c)=>assert_eq!(c.result,Ok(Some(vec![7]))),_=>panic!("completion")
+    }
+    assert!(matches!(control_reply(&control,C::BeginDrain{worker:w.clone(),deadline:Instant::now()}),R::DrainStarted));
+    assert!(matches!(control_reply(&control,C::FinishDrain{worker:w.clone()}),R::Drain(DrainStatus::Drained)));
+    assert_eq!(producer.send(msg(2,8)),Err(ExecutorError::Host(Error::Stale)));
+    assert!(matches!(control_reply(&control,C::Snapshot),R::Snapshot(s) if s.workers==0&&s.reserved_bytes==0));
+    let stopped=driver.stop().unwrap();
+    assert_eq!(stopped.executor.snapshot().workers,0);
+    assert!(matches!(control.try_submit(C::ScaleUp),Err(ExecutorError::Disconnected)));
+}
+#[test]
+fn live_control_progresses_under_completion_backpressure(){
+    use atto_proxy::executor::{ControlCommand as C,ControlReply as R};
+    let mut e=executor();let w=e.scale_up().unwrap();
+    let (done,seen)=mpsc::channel();
+    let a=e.register(&w,Box::new(move|v,_|{done.send(()).unwrap();Ok(v.to_vec())})).unwrap();
+    for i in 1..=4{e.send(&a,msg(i,i as u8)).unwrap();}
+    let driver=e.start_background(1,1).unwrap();let control=driver.control();
+    // Two completed handlers without consuming output: one channel event,
+    // one pending event. Control must not wait for consumer credit.
+    seen.recv_timeout(Duration::from_secs(5)).unwrap();seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    let new=match control_reply(&control,C::ScaleUp){R::Worker(w)=>w,_=>panic!("worker reply")};
+    assert_ne!(new.id(),w.id());
+    assert!(matches!(control_reply(&control,C::Snapshot),R::Snapshot(s) if s.workers==2&&s.reserved_bytes==128));
+    let stopped=driver.stop().unwrap();assert_eq!(stopped.executor.snapshot().workers,2);
+}
+#[test]
+fn live_drain_closes_admission_while_handler_is_active(){
+    use atto_proxy::executor::{ControlCommand as C,ControlReply as R,ExecutorEvent};
+    let mut e=executor();let w=e.scale_up().unwrap();
+    let (started,seen)=mpsc::channel();let (release,wait)=mpsc::channel();
+    let a=e.register(&w,Box::new(move|v,_|{started.send(()).unwrap();wait.recv_timeout(Duration::from_secs(10)).unwrap();Ok(v.to_vec())})).unwrap();
+    let p=e.producer(&a).unwrap();p.send(msg(1,1)).unwrap();
+    let driver=e.start_background(1,1).unwrap();let control=driver.control();
+    seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(control_reply(&control,C::BeginDrain{worker:w.clone(),deadline:Instant::now()+Duration::from_secs(60)}),R::DrainStarted));
+    assert_eq!(p.send(msg(2,2)),Err(ExecutorError::Host(Error::NotRunning)));
+    let receipt=control.try_submit(C::FinishDrain{worker:w.clone()}).unwrap();
+    assert!(matches!(receipt.recv_timeout(Duration::from_secs(5)).unwrap(),Err(ExecutorError::Busy)));
+    release.send(()).unwrap();
+    assert!(matches!(driver.recv_timeout(Duration::from_secs(5)).unwrap(),ExecutorEvent::Completion(_)));
+    assert!(matches!(control_reply(&control,C::FinishDrain{worker:w}),R::Drain(DrainStatus::Drained)));
+    driver.stop().unwrap();
+}
