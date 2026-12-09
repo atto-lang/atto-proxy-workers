@@ -21,11 +21,21 @@ pub struct Supervisor {
     generation: u64,
     session: [u8;16],
     worker: Worker,
+    dispatch_cursor:u64,
 }
 impl Supervisor {
     pub fn new(session:[u8;16],limits:WorkerLimits)->Result<Self,Error>{
         Ok(Self{owner:Arc::new(()),generation:1,session,
-            worker:Worker::new(session,limits.actors,limits.queue,limits.pending)?})
+            worker:Worker::new(session,limits.actors,limits.queue,limits.pending)?,dispatch_cursor:0})
+    }
+    pub(crate) fn next_ready_actor(&mut self)->Option<SupervisedRef>{
+        let actor=self.worker.next_ready_actor(self.dispatch_cursor)?;
+        Some(SupervisedRef{owner:Arc::clone(&self.owner),generation:self.generation,actor})
+    }
+    pub(crate) fn dispatch_selected(&mut self,r:&SupervisedRef,c:&Cancellation)->Result<Option<Vec<u8>>,Error>{
+        let a=self.check(r)?;
+        self.dispatch_cursor=a.actor.id;
+        self.worker.dispatch_one(a,c)
     }
     pub(crate) fn set_byte_budget(&mut self,bytes:usize)->Result<(),Error>{self.worker.set_byte_budget(bytes)}
     pub fn generation(&self)->u64{self.generation}
@@ -69,6 +79,7 @@ impl Supervisor {
         let replacement=Worker::new(self.session,limits.actors,limits.queue,limits.pending)?;
         let retired=std::mem::replace(&mut self.worker,replacement);
         self.generation=next;
+        self.dispatch_cursor=0;
         drop(retired);
         Ok(status)
     }
