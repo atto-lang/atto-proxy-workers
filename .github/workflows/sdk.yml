@@ -32,7 +32,7 @@ jobs:
         run: |
           set -eu
           case "$SDK" in
-            rust) cargo test && node ../../conformance/formal/worker-drain-model.mjs && node ../../conformance/formal/worker-drain-deadline-model.mjs && node ../../conformance/formal/worker-supervisor-model.mjs ;;
+            rust) cargo test && node ../../conformance/formal/worker-drain-model.mjs && node ../../conformance/formal/worker-drain-deadline-model.mjs && node ../../conformance/formal/worker-supervisor-model.mjs && node ../../conformance/formal/worker-pool-model.mjs ;;
             golang) go test -race ./... ;;
             cpp) c++ -std=c++20 -Wall -Wextra -Werror -Iinclude tests/frame.cpp -o /tmp/frame && /tmp/frame && c++ -std=c++20 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -g -O1 -Iinclude tests/epoch_gate.cpp -o /tmp/epoch_gate && /tmp/epoch_gate ;;
             java) mkdir -p /tmp/atto-java; javac -d /tmp/atto-java src/main/java/org/attolang/proxy/Frame.java src/test/java/org/attolang/proxy/FrameSmoke.java; java -cp /tmp/atto-java org.attolang.proxy.FrameSmoke ;;

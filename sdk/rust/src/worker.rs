@@ -38,6 +38,7 @@ pub fn poll_drain(&mut self)->DrainStatus{
     self.drain_status=Some(status);
     status
 }
+pub(crate) fn set_byte_budget(&mut self,bytes:usize)->Result<(),Error>{self.host.set_byte_budget(bytes)}
 pub fn is_draining(&self)->bool{self.draining}
 /// Dispatch is synchronous and exclusively borrows the worker, so this can
 /// only observe quiescence between handler calls. Includes one-way messages.
