@@ -1,6 +1,6 @@
 //! Persistent, process-local execution threads with one outstanding dispatch
 //! (including uncollected completion) per worker. The coordinator is exclusive;
-//! admissions to other idle workers remain possible while handlers run.
+//! mailbox admission and token lookup remain possible during execution.
 use crate::{host::{Error,Message},pool::PoolLimits,supervisor::{Supervisor,SupervisedRef},
     worker::{Cancellation,DrainStatus,Handler}};
 use std::{collections::BTreeMap,panic::{catch_unwind,AssertUnwindSafe},
@@ -37,8 +37,15 @@ impl Slot{
         let thread=thread::Builder::new().spawn(move||{
             while let Ok(command)=commands.recv(){
                 let result=catch_unwind(AssertUnwindSafe(||{
+                    let prepared={
+                        let mut worker=shared.lock().map_err(|_|ExecutorError::Quarantined)?;
+                        worker.prepare_selected(&command.actor.actor,&command.fallback)?
+                    };
+                    let Some(mut prepared)=prepared else{return Ok(None)};
+                    // No supervisor mutex is held while user code executes.
+                    let (panicked,result)=prepared.run();
                     let mut worker=shared.lock().map_err(|_|ExecutorError::Quarantined)?;
-                    worker.dispatch_selected(&command.actor.actor,&command.fallback).map_err(ExecutorError::from)
+                    worker.finish_selected(prepared,panicked,result).map_err(ExecutorError::from)
                 }));
                 let result=match result{
                     Ok(r)=>r,
@@ -56,6 +63,10 @@ impl Slot{
             }
         }).map_err(|_|ExecutorError::SpawnFailed)?;
         Ok(Self{supervisor,tx:Some(tx),rx,thread:Some(thread),state:State::Idle})
+    }
+    fn mailbox(&self)->EResult<std::sync::MutexGuard<'_,Supervisor>>{
+        if self.state==State::Quarantined{return Err(ExecutorError::Quarantined)}
+        self.supervisor.lock().map_err(|_|ExecutorError::Quarantined)
     }
     fn idle(&self)->EResult<std::sync::MutexGuard<'_,Supervisor>>{
         match self.state{
@@ -119,10 +130,10 @@ impl PersistentExecutor{
         Ok(ExecutorActorRef{worker:r.clone(),actor})
     }
     pub fn send(&mut self,r:&ExecutorActorRef,m:Message)->EResult<()>{
-        self.slot(&r.worker)?.idle()?.send(&r.actor,m)?;Ok(())
+        self.slot(&r.worker)?.mailbox()?.send(&r.actor,m)?;Ok(())
     }
     pub fn cancellation(&self,r:&ExecutorActorRef,request:u64)->EResult<Cancellation>{
-        Ok(self.slot(&r.worker)?.idle()?.cancellation(&r.actor,request)?)
+        Ok(self.slot(&r.worker)?.mailbox()?.cancellation(&r.actor,request)?)
     }
     pub fn cancel_request(&mut self,r:&ExecutorActorRef,request:u64)->EResult<()>{
         self.slot(&r.worker)?.idle()?.cancel_request(&r.actor,request)?;Ok(())
