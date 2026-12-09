@@ -225,6 +225,14 @@ jobs:
           test ! -s "$RUNNER_TEMP/retirement-accounting.err"
           cat "$RUNNER_TEMP/retirement-accounting.txt"
           printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat sat sat sat sat sat sat | diff - "$RUNNER_TEMP/retirement-accounting.txt"
+      - name: Prove retirement scanner induction (abstract)
+        run: |
+          set -euo pipefail
+          test "$(git hash-object conformance/formal/retirement_scan_induction.smt2)" = 3668b91825b1d966e958226a8916f4d2f6d97d4a
+          timeout 30s z3 -smt2 conformance/formal/retirement_scan_induction.smt2 > "$RUNNER_TEMP/retirement-scan.txt" 2> "$RUNNER_TEMP/retirement-scan.err"
+          test ! -s "$RUNNER_TEMP/retirement-scan.err"
+          cat "$RUNNER_TEMP/retirement-scan.txt"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat sat sat sat sat sat | diff - "$RUNNER_TEMP/retirement-scan.txt"
       - run: node conformance/formal/retirement-byte-budget.mjs
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
