@@ -376,3 +376,16 @@ fn timeout_report_survives_repeated_poll_and_completed_token_stays_terminal(){
     assert_eq!(e.drain_recovery(&w).unwrap(),Some(r));
     assert!(!finished.is_cancelled());
 }
+
+#[test]
+fn retirement_returns_recovery_even_when_it_discovers_expiry(){
+    let mut e=executor();let w=e.scale_up().unwrap();
+    let a=e.register(&w,Box::new(|_,_|panic!("must not execute"))).unwrap();
+    e.send(&a,msg(1,1)).unwrap();
+    e.begin_scale_down(&w,Instant::now()).unwrap();
+    let retired=e.finish_scale_down_with_recovery(&w).unwrap();
+    assert_eq!(retired.status,DrainStatus::TimedOut);
+    assert_eq!(retired.recovery.unwrap().queued_requests[0].1,1);
+    assert_eq!(e.snapshot().reserved_bytes,0);
+    assert_eq!(e.send(&a,msg(2,2)),Err(ExecutorError::Host(Error::Stale)));
+}

@@ -363,6 +363,7 @@ impl PersistentExecutor{
             ControlCommand::PollDrain{worker}=>Ok(ControlReply::Drain(self.poll_scale_down(&worker)?)),
             ControlCommand::FinishDrain{worker}=>Ok(ControlReply::Drain(self.finish_scale_down(&worker)?)),
             ControlCommand::DrainRecovery{worker}=>Ok(ControlReply::Recovery(self.drain_recovery(&worker)?)),
+            ControlCommand::FinishDrainWithRecovery{worker}=>Ok(ControlReply::Retired(self.finish_scale_down_with_recovery(&worker)?)),
         }
     }
     pub fn begin_scale_down(&mut self,r:&ExecutorWorkerRef,deadline:Instant)->EResult<()>{
@@ -380,16 +381,28 @@ impl PersistentExecutor{
     /// Retire only an idle, terminal worker. Joining the already idle thread
     /// completes before returning the reservation to the coordinator.
     pub fn finish_scale_down(&mut self,r:&ExecutorWorkerRef)->EResult<DrainStatus>{
+        Ok(self.finish_scale_down_with_recovery(r)?.status)
+    }
+    /// Atomically capture the terminal recovery report before removing the
+    /// slot. Use this API instead of status-only retirement when recovery
+    /// metadata is required, including expiry discovered during retirement.
+    pub fn finish_scale_down_with_recovery(&mut self,r:&ExecutorWorkerRef)->EResult<Retirement>{
         let id=self.id(r)?;
-        let status=self.slot(r)?.idle()?.poll_drain();
-        if !matches!(status,DrainStatus::Drained|DrainStatus::TimedOut){return Err(Error::NotRunning.into())}
+        let (status,recovery)={
+            let mut worker=self.slot(r)?.idle()?;
+            let status=worker.poll_drain();
+            if !matches!(status,DrainStatus::Drained|DrainStatus::TimedOut){return Err(Error::NotRunning.into())}
+            (status,worker.drain_recovery().cloned())
+        };
         drop(self.slots.remove(&id));
-        Ok(status)
+        Ok(Retirement{status,recovery})
     }
 }
 
 /// The coordinator has stopped, but the executor, admitted work, and all
 /// already-collected events are returned to the owner rather than discarded.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Retirement{pub status:DrainStatus,pub recovery:Option<DrainRecovery>}
 pub struct StoppedExecutor{
     pub executor:PersistentExecutor,
     pub buffered:Vec<ExecutorEvent>,
@@ -401,12 +414,13 @@ pub enum ControlCommand{
     BeginDrain{worker:ExecutorWorkerRef,deadline:Instant},
     PollDrain{worker:ExecutorWorkerRef},
     FinishDrain{worker:ExecutorWorkerRef},
+    FinishDrainWithRecovery{worker:ExecutorWorkerRef},
     DrainRecovery{worker:ExecutorWorkerRef},
 }
 pub enum ControlReply{
     Snapshot(ExecutorSnapshot),Worker(ExecutorWorkerRef),
     Actor{actor:ExecutorActorRef,producer:Producer},
-    DrainStarted,Drain(DrainStatus),Recovery(Option<DrainRecovery>),
+    DrainStarted,Drain(DrainStatus),Recovery(Option<DrainRecovery>),Retired(Retirement),
 }
 struct ControlRequest{
     command:ControlCommand,reply:SyncSender<EResult<ControlReply>>,
