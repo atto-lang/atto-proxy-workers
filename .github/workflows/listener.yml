@@ -239,4 +239,8 @@ jobs:
           node-version: '22'
       - run: node --experimental-sqlite reference/listener/verify_retirement_budget_crash.mjs
       - run: node --experimental-sqlite reference/listener/verify_source_retirement_kill.mjs
+      - name: Verify exact SQLite canonical sequence range refinement
+        run: |
+          test "$(git hash-object reference/listener/verify_retirement_sequence_order.mjs)" = 7c7bd8ac15c0f23fe2d33864fbfe5964239e276c
+          node --experimental-sqlite reference/listener/verify_retirement_sequence_order.mjs
       - run: cargo test --manifest-path reference/listener/Cargo.toml
