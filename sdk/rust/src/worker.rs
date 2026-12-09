@@ -1,4 +1,4 @@
-use crate::host::{ActorRef,Host,Error,Message};
+use crate::host::{ActorRef,Host,Error,Message,ReceivedMessage};
 use std::{collections::BTreeMap,sync::{Arc,atomic::{AtomicU8,Ordering}}};
 #[derive(Clone,Default)] pub struct Cancellation(Arc<AtomicU8>);
 impl Cancellation {pub fn cancel(&self){let _=self.0.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire);} pub fn is_cancelled(&self)->bool{self.0.load(Ordering::Acquire)==1} fn finish(&self)->bool{self.0.compare_exchange(0,2,Ordering::AcqRel,Ordering::Acquire).is_ok()}}
@@ -7,6 +7,23 @@ pub type Handler=Box<dyn FnMut(&[u8],&Cancellation)->Result<Vec<u8>,Error>+Send>
 /// Process-local shutdown status, observed between synchronous handler calls.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum DrainStatus { Accepting, Draining, Drained, TimedOut }
+/// Private execution lease: the handler and input are exclusively owned
+/// outside the worker mutex. Only the executor may use this split API.
+pub(crate) struct PreparedDispatch {
+    actor:ActorRef,
+    message:ReceivedMessage,
+    handler:Handler,
+    token:Cancellation,
+}
+impl PreparedDispatch {
+    pub(crate) fn run(&mut self)->(bool,Result<Vec<u8>,Error>){
+        if self.token.is_cancelled(){return (false,Err(Error::Cancelled))}
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||(self.handler)(self.message.bytes(),&self.token))){
+            Ok(result)=>(false,result),
+            Err(_)=>(true,Err(Error::HandlerPanicked)),
+        }
+    }
+}
 pub struct Worker {session:[u8;16],host:Host,handlers:BTreeMap<ActorRef,Handler>,tokens:BTreeMap<u64,(ActorRef,Cancellation)>,draining:bool,drain_deadline:Option<std::time::Instant>,drain_status:Option<DrainStatus>}
 impl Worker {
 /// Session must be supplied by a trusted authenticated session manager.
@@ -45,6 +62,42 @@ pub(crate) fn cancel_outstanding_tokens(&mut self){
 pub(crate) fn next_ready_actor(&mut self,after:u64)->Option<ScopedRef>{
     if self.poll_drain()==DrainStatus::TimedOut{return None}
     self.host.next_ready_actor(after).map(|actor|ScopedRef{session:self.session,actor})
+}
+/// Reserve one dispatch under exclusive worker ownership. Caller must
+/// prevent stop, retirement and additional dispatches until finish.
+pub(crate) fn prepare_dispatch(&mut self,r:ScopedRef,fallback:&Cancellation)->Result<Option<PreparedDispatch>,Error>{
+    let actor=self.check(r)?;
+    if self.poll_drain()==DrainStatus::TimedOut{return Err(Error::NotRunning)}
+    if !self.handlers.contains_key(&actor){return Err(Error::Stale)}
+    let Some(message)=self.host.receive_leased(actor)? else{return Ok(None)};
+    let token=match message.request(){
+        Some(id)=>self.tokens.get(&id).filter(|v|v.0==actor).map(|v|v.1.clone()).expect("admitted request token"),
+        None=>fallback.clone(),
+    };
+    let handler=self.handlers.remove(&actor).expect("registered handler");
+    Ok(Some(PreparedDispatch{actor,message,handler,token}))
+}
+/// Reinstall the handler or retire its actor before returning the result.
+/// The input lease remains charged through this finalization.
+pub(crate) fn finish_prepared(&mut self,prepared:PreparedDispatch,panicked:bool,result:Result<Vec<u8>,Error>)->Result<Option<Vec<u8>>,Error>{
+    let PreparedDispatch{actor,message,handler,token}=prepared;
+    if panicked{
+        token.cancel();
+        self.host.stop(actor)?;
+        self.tokens.retain(|_,v|{if v.0==actor{v.1.cancel();false}else{true}});
+        drop(handler);
+        return Err(Error::HandlerPanicked)
+    }
+    let completed=if message.request().is_some(){token.finish()}else{!token.is_cancelled()};
+    self.handlers.insert(actor,handler);
+    if let Some(id)=message.request(){
+        if completed{self.host.complete(actor,id)?;}else{self.host.cancel(actor,id)?;}
+        self.tokens.remove(&id);
+    }
+    if !completed{return Err(Error::Cancelled)}
+    let bytes=result?;
+    if bytes.len()>crate::MAX{return Err(Error::Limit)}
+    Ok(Some(bytes))
 }
 pub(crate) fn set_byte_budget(&mut self,bytes:usize)->Result<(),Error>{self.host.set_byte_budget(bytes)}
 pub fn is_draining(&self)->bool{self.draining}

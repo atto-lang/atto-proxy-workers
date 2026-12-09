@@ -1,6 +1,6 @@
 //! Process-local, single-slot supervisor. All operations serialize through
 //! exclusive ownership. References are opaque local capabilities, not wire IDs.
-use crate::{host::{Error,Message},worker::{Worker,ScopedRef,Handler,Cancellation,DrainStatus}};
+use crate::{host::{Error,Message},worker::{Worker,ScopedRef,Handler,Cancellation,DrainStatus,PreparedDispatch}};
 use std::{sync::Arc,time::Instant};
 
 #[derive(Clone,Debug)]
@@ -32,6 +32,14 @@ impl Supervisor {
     pub(crate) fn next_ready_actor(&mut self)->Option<SupervisedRef>{
         let actor=self.worker.next_ready_actor(self.dispatch_cursor)?;
         Some(SupervisedRef{owner:Arc::clone(&self.owner),generation:self.generation,actor})
+    }
+    pub(crate) fn prepare_selected(&mut self,r:&SupervisedRef,c:&Cancellation)->Result<Option<PreparedDispatch>,Error>{
+        let a=self.check(r)?;
+        self.dispatch_cursor=a.actor.id;
+        self.worker.prepare_dispatch(a,c)
+    }
+    pub(crate) fn finish_selected(&mut self,prepared:PreparedDispatch,panicked:bool,result:Result<Vec<u8>,Error>)->Result<Option<Vec<u8>>,Error>{
+        self.worker.finish_prepared(prepared,panicked,result)
     }
     pub(crate) fn dispatch_selected(&mut self,r:&SupervisedRef,c:&Cancellation)->Result<Option<Vec<u8>>,Error>{
         let a=self.check(r)?;

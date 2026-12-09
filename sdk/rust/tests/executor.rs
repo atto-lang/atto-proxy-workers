@@ -77,3 +77,73 @@ fn unexpected_unwind_quarantines_and_keeps_reservation(){
     assert_eq!(e.snapshot().reserved_bytes,64);
     assert_eq!(e.try_start(&w,&Cancellation::default()),Err(ExecutorError::Quarantined));
 }
+
+#[test]
+fn busy_mailbox_admission_preserves_lease_budget_and_fifo(){
+    let mut e=executor();let w=e.scale_up().unwrap();
+    let (started,seen)=mpsc::channel();let (release,wait)=mpsc::channel();
+    let mut first=true;
+    let a=e.register(&w,Box::new(move|v,_|{
+        if first{first=false;started.send(()).unwrap();wait.recv_timeout(Duration::from_secs(10)).unwrap();}
+        Ok(vec![v[0]])
+    })).unwrap();
+    let mut bytes=Vec::with_capacity(60);bytes.push(1);
+    e.send(&a,Message{request:Some(1),bytes}).unwrap();
+    let c=Cancellation::default();
+    assert_eq!(e.try_start(&w,&c),Ok(true));
+    seen.recv_timeout(Duration::from_secs(3)).unwrap();
+    let mut too_large=Vec::with_capacity(5);too_large.push(9);
+    assert_eq!(e.send(&a,Message{request:Some(2),bytes:too_large}),Err(ExecutorError::Host(Error::Limit)));
+    e.send(&a,msg(2,2)).unwrap();
+    e.send(&a,msg(3,3)).unwrap();
+    assert_eq!(e.send(&a,msg(2,9)),Err(ExecutorError::Host(Error::Duplicate)));
+    let active=e.cancellation(&a,1).unwrap();
+    let queued=e.cancellation(&a,2).unwrap();
+    queued.cancel();
+    assert!(!active.is_cancelled());
+    assert_eq!(e.try_start(&w,&c),Err(ExecutorError::Busy));
+    assert_eq!(e.stop(&a),Err(ExecutorError::Busy));
+    release.send(()).unwrap();
+    assert_eq!(collect(&mut e,&w).result,Ok(Some(vec![1])));
+    assert_eq!(e.try_start(&w,&c),Ok(true));
+    assert_eq!(collect(&mut e,&w).result,Err(ExecutorError::Host(Error::Cancelled)));
+    assert_eq!(e.try_start(&w,&c),Ok(true));
+    assert_eq!(collect(&mut e,&w).result,Ok(Some(vec![3])));
+    assert_eq!(e.try_start(&w,&c),Ok(false));
+}
+#[test]
+fn active_request_remains_discoverable_during_handler_execution(){
+    let mut e=executor();let w=e.scale_up().unwrap();
+    let (started,seen)=mpsc::channel();let (release,wait)=mpsc::channel();
+    let a=e.register(&w,Box::new(move|_,c|{
+        started.send(()).unwrap();wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(c.is_cancelled());Ok(vec![1])
+    })).unwrap();
+    e.send(&a,msg(1,1)).unwrap();
+    assert_eq!(e.try_start(&w,&Cancellation::default()),Ok(true));
+    seen.recv_timeout(Duration::from_secs(3)).unwrap();
+    e.cancellation(&a,1).unwrap().cancel();
+    release.send(()).unwrap();
+    assert_eq!(collect(&mut e,&w).result,Err(ExecutorError::Host(Error::Cancelled)));
+    assert!(matches!(e.cancellation(&a,1),Err(ExecutorError::Host(Error::Missing))));
+}
+#[test]
+fn actor_panic_discards_work_admitted_during_execution(){
+    let mut e=executor();let w=e.scale_up().unwrap();
+    let (started,seen)=mpsc::channel();let (release,wait)=mpsc::channel();
+    let a=e.register(&w,Box::new(move|_,_|{
+        started.send(()).unwrap();wait.recv_timeout(Duration::from_secs(10)).unwrap();panic!("synthetic handler panic")
+    })).unwrap();
+    let b=e.register(&w,Box::new(|v,_|Ok(v.to_vec()))).unwrap();
+    e.send(&a,msg(1,1)).unwrap();
+    assert_eq!(e.try_start(&w,&Cancellation::default()),Ok(true));
+    seen.recv_timeout(Duration::from_secs(3)).unwrap();
+    e.send(&a,msg(2,2)).unwrap();e.send(&b,msg(3,3)).unwrap();
+    let at=e.cancellation(&a,2).unwrap();let bt=e.cancellation(&b,3).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(collect(&mut e,&w).result,Err(ExecutorError::Host(Error::HandlerPanicked)));
+    assert!(at.is_cancelled());assert!(!bt.is_cancelled());
+    assert_eq!(e.send(&a,msg(4,4)),Err(ExecutorError::Host(Error::Stale)));
+    assert_eq!(e.try_start(&w,&Cancellation::default()),Ok(true));
+    assert_eq!(collect(&mut e,&w).result,Ok(Some(vec![3])));
+}
