@@ -1104,3 +1104,43 @@ fn normal_worker_receipt_exact_epoch_and_legacy_bypass_denial() -> Result<()> {
     assert!(!db.confirm_normal_worker(&second,&receipt,1010,&key)?);
     Ok(())
 }
+
+#[test]
+fn normal_destination_reopens_and_deduplicates_across_epochs() -> Result<()> {
+    use atto_listener_reference::{BoundSubmission as B,NormalDestination};
+    use atto_proxy::{executor::PersistentExecutor,pool::PoolLimits,supervisor::WorkerLimits};
+    let dir=tempfile::tempdir().unwrap();let path=dir.path().join("normal-destination.db");
+    let src=[83;32];let dst=[68;32];let key=[7;32];
+    let mut db=Inbox::open(":memory:")?;
+    assert!(db.require_authenticated_receipts(src,dst,&key)?);
+    let mut dest=NormalDestination::provision(&path,src,dst,&key,1,100)?;
+    let mut e=PersistentExecutor::new([8;16],PoolLimits{max_workers:1,
+        worker:WorkerLimits{actors:1,queue:3,pending:3},bytes_per_worker:64,max_reserved_bytes:64}).unwrap();
+    let w=e.scale_up().unwrap();let a=e.register(&w,Box::new(|v,_|Ok(v.to_vec()))).unwrap();let p=e.producer(&a).unwrap();
+    assert!(db.admit("work",b"x")?);
+    let claim=db.claim_for_worker("work",0,10)?.unwrap();let epoch=claim.epoch();
+    assert!(matches!(db.submit_worker_claim(claim,&p,1,0)?,B::Admitted(_)));
+    let first=db.authorize_normal_worker("work",epoch,0,&key)?.unwrap();
+    assert!(dest.install_fence(&first,0,&key)?);
+    let old_receipt=dest.accept(&first,1,&key)?.unwrap();
+    assert!(dest.accept(&first,10,&key)?.is_none());
+    drop(dest);
+    assert!(NormalDestination::open(&path,src,dst,&[8;32],1,100).is_err());
+    let mut dest=NormalDestination::open(&path,src,dst,&key,1,100)?;
+    assert!(dest.accept(&first,9,&key)?.is_none());
+    assert!(!db.confirm_normal_worker(&first,&old_receipt,10,&key)?);
+    assert_eq!(db.recover_expired_batch(10,1)?,Some(1));
+    let next=db.claim_for_worker("work",1010,10)?.unwrap();let newer=next.epoch();
+    assert!(matches!(db.submit_worker_claim(next,&p,2,1010)?,B::Admitted(_)));
+    let second=db.authorize_normal_worker("work",newer,1010,&key)?.unwrap();
+    assert!(dest.install_fence(&second,1010,&key)?);
+    assert!(dest.accept(&first,1010,&key)?.is_none());
+    assert!(!db.confirm_normal_worker(&second,&old_receipt,1010,&key)?);
+    let receipt=dest.accept(&second,1010,&key)?.unwrap();
+    assert!(db.confirm_normal_worker(&second,&receipt,1010,&key)?);
+    assert!(!db.confirm_normal_worker(&second,&receipt,1010,&key)?);
+    let conn=rusqlite::Connection::open(&path)?;
+    let count:i64=conn.query_row("SELECT count(*) FROM normal_effect WHERE committed=1",[],|r|r.get(0))?;
+    assert_eq!(count,1);
+    Ok(())
+}

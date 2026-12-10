@@ -5,7 +5,7 @@ use std::time::Duration;
 pub struct Inbox(Connection,bool);
 
 mod worker_bridge;
-pub use worker_bridge::{WorkerClaim,WorkerAttempt,AttemptState,SubmitFailure,BoundSubmission,NormalGrant,NormalReceipt};
+pub use worker_bridge::{WorkerClaim,WorkerAttempt,AttemptState,SubmitFailure,BoundSubmission,NormalGrant,NormalReceipt,NormalDestination};
 mod receipt;
 mod checkpoint;
 pub use checkpoint::{SourceCheckpoint,DestinationCheckpoint};
