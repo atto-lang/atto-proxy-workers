@@ -39,3 +39,24 @@ jobs:
             scala) sbt 'Test / runMain atto.proxy.FrameSmoke' ;;
             erlang) rebar3 eunit ;;
           esac
+  aggregate-credit-proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify exact checkout and solve aggregate credit obligations
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends z3
+          receipt="$(mktemp)"
+          trap 'rm -f "$receipt"' EXIT
+          z3 -smt2 conformance/formal/StreamLedgerAggregate.smt2 > "$receipt"
+          diff -u conformance/formal/StreamLedgerAggregate.expected "$receipt"
+          git diff --exit-code HEAD
