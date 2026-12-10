@@ -202,3 +202,69 @@ impl Inbox{
         tx.commit()?;Ok(ok)
     }
 }
+
+// Dedicated reference effect store; no DLQ namespace reuse.
+const DEST_SCHEMA:&str="CREATE TABLE normal_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),tick INTEGER NOT NULL CHECK(typeof(tick)='integer' AND tick>=0)); INSERT INTO normal_clock VALUES(1,0); CREATE TABLE normal_effect(id TEXT PRIMARY KEY,digest BLOB NOT NULL CHECK(typeof(digest)='blob' AND length(digest)=32),epoch INTEGER NOT NULL CHECK(typeof(epoch)='integer' AND epoch>0),binding BLOB NOT NULL CHECK(typeof(binding)='blob' AND length(binding)=56),committed INTEGER NOT NULL CHECK(typeof(committed)='integer' AND committed IN (0,1)));";
+const DEST_ADVANCE:&str="UPDATE normal_clock SET tick=?1 WHERE singleton=1 AND tick<=?1";
+const DEST_APPLY:&str="INSERT INTO normal_effect(id,digest,epoch,binding,committed) SELECT ?1,?2,?3,?4,?5 WHERE EXISTS(SELECT 1 FROM normal_effect WHERE id=?1) OR ((SELECT count(*) FROM normal_effect)<?6 AND length(CAST(?1 AS BLOB))+96<=?7-(SELECT coalesce(sum(length(CAST(id AS BLOB))+96),0) FROM normal_effect)) ON CONFLICT(id) DO UPDATE SET epoch=excluded.epoch,binding=excluded.binding,committed=max(normal_effect.committed,excluded.committed) WHERE normal_effect.digest=excluded.digest AND excluded.epoch>=normal_effect.epoch AND (excluded.epoch>normal_effect.epoch OR excluded.binding=normal_effect.binding)";
+/// The committed row is the entire reference effect. An external effect
+/// must use its own equivalent transactional fence/dedup contract.
+/// Clocks must be trusted and comparable, and both stores must be
+/// protected against rollback. No retirement; full capacity fails closed.
+pub struct NormalDestination{
+    db:rusqlite::Connection,policy:ReceiptPolicy,max_rows:i64,max_bytes:i64,
+}
+impl NormalDestination{
+    fn connect(path:&std::path::Path)->Result<rusqlite::Connection>{
+        let db=rusqlite::Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.execute_batch("PRAGMA synchronous=FULL;")?;Ok(db)
+    }
+    fn policy_valid(source:[u8;32],destination:[u8;32],max_rows:i64,max_bytes:i64)->bool{
+        source!=[0;32]&&destination!=[0;32]&&source!=destination&&max_rows>0&&max_bytes>0
+    }
+    /// Explicit provisioning avoids silently resetting a missing database.
+    pub fn provision(path:impl AsRef<std::path::Path>,source:[u8;32],destination:[u8;32],secret:&[u8;32],max_rows:i64,max_bytes:i64)->Result<Self>{
+        if !Self::policy_valid(source,destination,max_rows,max_bytes){return Err(rusqlite::Error::InvalidQuery)}
+        let path=path.as_ref();
+        std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|_|rusqlite::Error::InvalidQuery)?;
+        let mut db=Self::connect(path)?;
+        let policy=ReceiptPolicy::new(source,destination,secret);
+        let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(DEST_SCHEMA)?;
+        tx.execute_batch("CREATE TABLE normal_policy(singleton INTEGER PRIMARY KEY CHECK(singleton=1),source BLOB NOT NULL,destination BLOB NOT NULL,commitment BLOB NOT NULL,max_rows INTEGER NOT NULL CHECK(max_rows>0),max_bytes INTEGER NOT NULL CHECK(max_bytes>0))")?;
+        tx.execute("INSERT INTO normal_policy VALUES(1,?,?,?,?,?)",params![&source[..],&destination[..],&policy.commitment[..],max_rows,max_bytes])?;
+        tx.commit()?;Ok(Self{db,policy,max_rows,max_bytes})
+    }
+    pub fn open(path:impl AsRef<std::path::Path>,source:[u8;32],destination:[u8;32],secret:&[u8;32],max_rows:i64,max_bytes:i64)->Result<Self>{
+        if !Self::policy_valid(source,destination,max_rows,max_bytes){return Err(rusqlite::Error::InvalidQuery)}
+        let mut db=Self::connect(path.as_ref())?;
+        let policy=ReceiptPolicy::new(source,destination,secret);
+        let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let valid:bool=tx.query_row("SELECT (SELECT count(*) FROM normal_policy)=1 AND EXISTS(SELECT 1 FROM normal_policy WHERE singleton=1 AND source=?1 AND destination=?2 AND commitment=?3 AND max_rows=?4 AND max_bytes=?5) AND (SELECT count(*) FROM normal_clock)=1 AND EXISTS(SELECT 1 FROM normal_clock WHERE singleton=1 AND typeof(tick)='integer' AND tick>=0)",params![&source[..],&destination[..],&policy.commitment[..],max_rows,max_bytes],|r|r.get(0))?;
+        let (rows,bytes):(i64,i64)=tx.query_row("SELECT count(*),coalesce(sum(length(CAST(id AS BLOB))+96),0) FROM normal_effect",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let invalid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM normal_effect WHERE typeof(id)!='text' OR typeof(digest)!='blob' OR length(digest)!=32 OR typeof(epoch)!='integer' OR epoch<=0 OR typeof(binding)!='blob' OR length(binding)!=56 OR typeof(committed)!='integer' OR committed NOT IN (0,1))",[],|r|r.get(0))?;
+        if !valid||invalid||rows>max_rows||bytes>max_bytes{return Err(rusqlite::Error::InvalidQuery)}
+        tx.commit()?;Ok(Self{db,policy,max_rows,max_bytes})
+    }
+    /// Installing a fence never clears a previously committed effect.
+    pub fn install_fence(&mut self,g:&NormalGrant,now:i64,secret:&[u8;32])->Result<bool>{
+        self.apply(g,now,secret,false)
+    }
+    /// Return only after the durable reference effect commits. New epochs
+    /// may recover a receipt for the same payload without duplicating it.
+    pub fn accept(&mut self,g:&NormalGrant,now:i64,secret:&[u8;32])->Result<Option<NormalReceipt>>{
+        if !self.apply(g,now,secret,true)?{return Ok(None)}
+        Ok(Some(NormalReceipt(g.mac(RECEIPT,secret).finalize().into_bytes().into())))
+    }
+    fn apply(&mut self,g:&NormalGrant,now:i64,secret:&[u8;32],commit:bool)->Result<bool>{
+        if now<0||!g.authorized(&self.policy,secret){return Ok(false)}
+        let digest:[u8;32]=Sha256::digest(&g.payload).into();
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(DEST_ADVANCE,[now])?!=1{return Ok(false)}
+        // Keep authenticated observations even for expired grants.
+        if now>=g.deadline{tx.commit()?;return Ok(false)}
+        let ok=tx.execute(DEST_APPLY,params![&g.key,&digest[..],g.epoch,&g.binding[..],commit,self.max_rows,self.max_bytes])?==1;
+        tx.commit()?;Ok(ok)
+    }
+}

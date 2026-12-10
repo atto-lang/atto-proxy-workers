@@ -15,6 +15,7 @@ jobs:
       - run: python3 reference/listener/verify_worker_binding.py
       - run: node conformance/formal/worker-normal-settlement-model.mjs
       - run: python3 reference/listener/verify_normal_settlement.py
+      - run: python3 reference/listener/verify_normal_destination.py
       - run: python3 reference/listener/lease_model.py
       - run: python3 reference/listener/verify_delivery.py
       - run: python3 reference/listener/verify_usage.py
