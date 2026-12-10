@@ -1072,3 +1072,35 @@ fn worker_binding_rejects_mismatched_claim_payload() -> Result<()>{
     assert!(matches!(b.submit_worker_claim(other,&p,1,0)?,B::Admitted(_)));
     Ok(())
 }
+
+#[test]
+fn normal_worker_receipt_exact_epoch_and_legacy_bypass_denial() -> Result<()> {
+    use atto_listener_reference::BoundSubmission as B;
+    use atto_proxy::{executor::PersistentExecutor,pool::PoolLimits,supervisor::WorkerLimits};
+    let src=[83;32];let dst=[68;32];let key=[7;32];
+    let mut db=Inbox::open(":memory:")?;
+    assert!(db.require_authenticated_receipts(src,dst,&key)?);
+    let mut e=PersistentExecutor::new([8;16],PoolLimits{max_workers:1,
+        worker:WorkerLimits{actors:1,queue:3,pending:3},bytes_per_worker:64,max_reserved_bytes:64}).unwrap();
+    let w=e.scale_up().unwrap();let a=e.register(&w,Box::new(|v,_|Ok(v.to_vec()))).unwrap();let p=e.producer(&a).unwrap();
+    assert!(db.admit("work",b"x")?);
+    let claim=db.claim_for_worker("work",0,10)?.unwrap();let epoch=claim.epoch();
+    assert!(matches!(db.submit_worker_claim(claim,&p,1,0)?,B::Admitted(_)));
+    assert!(!db.complete("work",epoch,0)?);
+    assert!(!db.fail("work",epoch,0,1)?);
+    let first=db.authorize_normal_worker("work",epoch,0,&key)?.unwrap();
+    assert!(first.sign_committed_receipt(src,dst,&[8;32]).is_none());
+    // Test-only trusted adapter simulates a committed destination effect.
+    let old=first.sign_committed_receipt(src,dst,&key).unwrap();
+    assert!(!db.confirm_normal_worker(&first,&old,10,&key)?);
+    assert_eq!(db.recover_expired_batch(10,1)?,Some(1));
+    let next=db.claim_for_worker("work",1010,10)?.unwrap();let newer=next.epoch();
+    assert!(!db.complete("work",newer,1010)?);
+    assert!(matches!(db.submit_worker_claim(next,&p,2,1010)?,B::Admitted(_)));
+    let second=db.authorize_normal_worker("work",newer,1010,&key)?.unwrap();
+    assert!(!db.confirm_normal_worker(&second,&old,1010,&key)?);
+    let receipt=second.sign_committed_receipt(src,dst,&key).unwrap();
+    assert!(db.confirm_normal_worker(&second,&receipt,1010,&key)?);
+    assert!(!db.confirm_normal_worker(&second,&receipt,1010,&key)?);
+    Ok(())
+}

@@ -5,7 +5,7 @@ use std::time::Duration;
 pub struct Inbox(Connection,bool);
 
 mod worker_bridge;
-pub use worker_bridge::{WorkerClaim,WorkerAttempt,AttemptState,SubmitFailure,BoundSubmission};
+pub use worker_bridge::{WorkerClaim,WorkerAttempt,AttemptState,SubmitFailure,BoundSubmission,NormalGrant,NormalReceipt};
 mod receipt;
 mod checkpoint;
 pub use checkpoint::{SourceCheckpoint,DestinationCheckpoint};
@@ -513,7 +513,7 @@ impl Inbox {
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         checkpoint::guard_live_handle(&tx,self.1)?;
         if !Self::observe(&tx, now)? { return Ok(false); }
-        let n = tx.execute("UPDATE inbox SET done=1 WHERE id=? AND epoch=? AND done=0 AND deadline>?", params![key,epoch,now])?;
+        let n = tx.execute("UPDATE inbox SET done=1 WHERE id=? AND epoch=? AND done=0 AND deadline>? AND worker_binding_epoch=0", params![key,epoch,now])?;
         tx.commit()?;
         Ok(n == 1)
     }
@@ -526,7 +526,7 @@ impl Inbox {
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         checkpoint::guard_live_handle(&tx,self.1)?;
         if !Self::observe(&tx, now)? { return Ok(false); }
-        let n = tx.execute("UPDATE inbox SET deadline=0,next_eligible=?,done=CASE WHEN epoch>=8 THEN 2 ELSE 0 END WHERE id=? AND epoch=? AND done=0 AND deadline>?", params![next,key,epoch,now])?;
+        let n = tx.execute("UPDATE inbox SET deadline=0,next_eligible=?,done=CASE WHEN epoch>=8 THEN 2 ELSE 0 END WHERE id=? AND epoch=? AND done=0 AND deadline>? AND worker_binding_epoch<epoch", params![next,key,epoch,now])?;
         tx.commit()?;
         Ok(n == 1)
     }
