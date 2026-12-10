@@ -16,6 +16,7 @@ jobs:
       - run: node conformance/formal/worker-normal-settlement-model.mjs
       - run: python3 reference/listener/verify_normal_settlement.py
       - run: python3 reference/listener/verify_normal_destination.py
+      - run: python3 reference/listener/verify_normal_destination_crash.py
       - run: python3 reference/listener/lease_model.py
       - run: python3 reference/listener/verify_delivery.py
       - run: python3 reference/listener/verify_usage.py
@@ -38,6 +39,11 @@ jobs:
       - run: python3 reference/listener/verify_fence_crash.py
       - name: Install Z3
         run: sudo apt-get update && sudo apt-get install -y z3
+      - name: Verify normal destination transition invariants
+        run: |
+          z3 -smt2 conformance/formal/worker_destination_transition.smt2 > "$RUNNER_TEMP/worker-destination-proof.txt"
+          cat "$RUNNER_TEMP/worker-destination-proof.txt"
+          python3 -c 'from pathlib import Path; import os; assert (Path(os.environ["RUNNER_TEMP"])/"worker-destination-proof.txt").read_text().split() == ["unsat"]*6 + ["sat"]*4'
       - name: Check incarnation safety and controls
         run: |
           z3 -smt2 conformance/formal/incarnation_rollover.smt2 > /tmp/atto-incarnation-proof.txt
