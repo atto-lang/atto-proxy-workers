@@ -330,3 +330,46 @@ fn dispatch_limit_serializes_different_message_claims() -> Result<()> {
     assert_eq!(handles.into_iter().map(|h| h.join().unwrap() as usize).sum::<usize>(),1);
     Ok(())
 }
+
+#[test]
+fn bounded_recovery_orders_and_preserves_backoff_across_reopen() -> Result<()> {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("sweep.db");
+    let mut a=Inbox::open(&path)?;
+    for key in ["a","b","c"] {
+        assert!(a.admit(key,b"x")?);
+        assert_eq!(a.claim_recovered(key,0,10)?.unwrap().0,1);
+    }
+    assert_eq!(a.recover_expired_batch(9,2)?,Some(0));
+    assert!(a.claim_recovered("a",10,10)?.is_none());
+    assert_eq!(a.recover_expired_batch(10,2)?,Some(2));
+    assert_eq!(a.recover_expired_batch(10,2)?,Some(1));
+    assert_eq!(a.recover_expired_batch(10,2)?,Some(0));
+    assert_eq!(a.recover_expired_batch(9,2)?,None);
+    assert_eq!(a.recover_expired_batch(10,257)?,None);
+    drop(a);
+    let mut a=Inbox::open(&path)?;
+    assert!(a.claim_recovered("a",1009,10)?.is_none());
+    assert_eq!(a.claim_recovered("a",1010,10)?.unwrap().0,2);
+    assert!(!a.complete("a",1,1010)?);
+    assert_eq!(a.recover_expired_batch(1020,1)?,Some(1));
+    assert!(a.claim_recovered("a",3019,10)?.is_none());
+    assert_eq!(a.claim_recovered("a",3020,10)?.unwrap().0,3);
+    Ok(())
+}
+
+#[test]
+fn recovery_saturates_deadline_and_settles_exhaustion() -> Result<()> {
+    let mut a=Inbox::open(":memory:")?;
+    assert!(a.admit("final",b"x")?);
+    for now in 0..8 {
+        assert_eq!(a.claim("final",now,1)?.unwrap().0,now+1);
+    }
+    assert_eq!(a.recover_expired_batch(8,1)?,Some(1));
+    assert_eq!(a.pending_dead_letter("final")?,Some((8,b"x".to_vec())));
+    assert!(a.admit("edge",b"x")?);
+    assert!(a.claim_recovered("edge",i64::MAX-1,1)?.is_some());
+    assert_eq!(a.recover_expired_batch(i64::MAX,1)?,Some(1));
+    assert!(a.claim_recovered("edge",i64::MAX,1)?.is_none());
+    Ok(())
+}
