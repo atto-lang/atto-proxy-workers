@@ -330,3 +330,52 @@ fn dispatch_limit_serializes_different_message_claims() -> Result<()> {
     assert_eq!(handles.into_iter().map(|h| h.join().unwrap() as usize).sum::<usize>(),1);
     Ok(())
 }
+
+#[test]
+fn subscription_quota_is_durable_and_identity_bound() -> Result<()> {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("scoped.db");
+    let mut a=Inbox::open_with_subscription_limit(&path,None,20,1000,2,1)?;
+    assert!(a.admit_in_subscription("a",b"x",1)?);
+    assert!(a.admit_in_subscription("b",b"x",1)?);
+    assert!(a.admit_in_subscription("c",b"x",2)?);
+    assert!(a.admit_in_subscription("d",b"x",3)?);
+    assert!(!a.admit_in_subscription("a",b"x",2)?);
+    assert!(!a.admit("a",b"x")?);
+    assert!(a.admit_in_subscription("a",b"x",1)?);
+    assert!(!a.admit_in_subscription("bad",b"x",-1)?);
+    let e=a.claim("a",0,10)?.unwrap().0;
+    assert!(a.claim("b",1,10)?.is_none());
+    let c=a.claim("c",1,10)?.unwrap().0;
+    assert!(a.claim("d",1,10)?.is_none());
+    assert!(a.fail("a",e,2,2)?);
+    assert!(a.claim("b",2,10)?.is_some());
+    assert!(a.complete("c",c,2)?);
+    drop(a);
+    assert!(Inbox::open_with_subscription_limit(&path,None,20,1000,2,2).is_err());
+    let mut b=Inbox::open_with_subscription_limit(&path,None,20,1000,2,1)?;
+    assert!(b.claim("a",4,10)?.is_none());
+    assert!(b.claim("d",4,10)?.is_some());
+    assert!(b.claim("a",12,10)?.is_some());
+    Ok(())
+}
+#[test]
+fn subscription_quota_serializes_independent_coordinators() -> Result<()> {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("subrace.db");
+    let mut a=Inbox::open_with_subscription_limit(&path,None,20,1000,3,1)?;
+    let keys=[("a",1),("b",1),("c",2),("d",2)];
+    for (k,s) in keys { assert!(a.admit_in_subscription(k,b"x",s)?); }
+    drop(a);
+    let barrier=std::sync::Arc::new(std::sync::Barrier::new(4));
+    let handles: Vec<_>=keys.into_iter().map(|(k,s)| {
+        let p=path.clone(); let g=barrier.clone();
+        std::thread::spawn(move || {
+            let mut a=Inbox::open_with_subscription_limit(p,None,20,1000,3,1).unwrap();
+            g.wait(); (s,a.claim(k,0,10).unwrap().is_some())
+        })
+    }).collect();
+    let outcomes:Vec<_>=handles.into_iter().map(|h|h.join().unwrap()).collect();
+    for s in [1,2] { assert_eq!(outcomes.iter().filter(|(g,ok)|*g==s&&*ok).count(),1); }
+    Ok(())
+}
