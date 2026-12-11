@@ -1,0 +1,5 @@
+#include "session_keys.hpp"
+#include <cassert>
+#include <cstdio>
+#include <vector>
+int main(){using namespace atto::proxy;std::vector<unsigned char> v;for(unsigned i=0;i<256;i++){Key32 e{},c{};for(unsigned j=0;j<32;j++){e[j]=static_cast<unsigned char>(i+3*j);c[j]=static_cast<unsigned char>(7*i+11*j+1);}auto k=derive_session_keys_v1(e,c);assert(k);v.insert(v.end(),k->session.begin(),k->session.end());v.insert(v.end(),k->initiator_ack.begin(),k->initiator_ack.end());v.insert(v.end(),k->responder_ack.begin(),k->responder_ack.end());c[0]^=1;auto o=derive_session_keys_v1(e,c);assert(o&&o->session!=k->session&&o->initiator_ack!=k->initiator_ack&&o->responder_ack!=k->responder_ack);}Key32 z{},n{};n[0]=1;assert(!derive_session_keys_v1(z,n)&&!derive_session_keys_v1(n,z));Key32 hash{};unsigned len=0;assert(EVP_Digest(v.data(),v.size(),hash.data(),&len,EVP_sha256(),nullptr)==1&&len==32);std::string hex;for(auto b:hash){char s[3];std::snprintf(s,sizeof s,"%02x",static_cast<unsigned>(b));hex+=s;}assert(hex=="3cecec9b4cce4bbde73863756b06403f392354c19adb4a54978d96c32d919145");std::puts("256 canonical + 256 perturbed contexts PASS");}

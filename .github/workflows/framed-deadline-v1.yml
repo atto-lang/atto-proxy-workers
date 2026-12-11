@@ -1,0 +1,23 @@
+name: Go absolute frame deadlines
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  deadlines:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: sdk/golang/go.mod
+          cache: false
+      - run: go test -race -count=50 -timeout=60s -run '^TestDeadline' ./... && go vet ./...
+        working-directory: sdk/golang
+      - run: |
+          sudo apt-get update && sudo apt-get install -y z3
+          result=$(z3 -smt2 conformance/formal/framed-deadline-ownership.smt2)
+          printf '%s\n' "$result"
+          test "$result" = "$(printf 'unsat\n%.0s' 1 2 3 4 5 6; printf 'sat\n%.0s' 1 2 3)"
