@@ -105,3 +105,58 @@ fn empty_worker_drains_without_registration(){
     assert!(w.is_drained());
     assert_eq!(w.register(Box::new(|_,_|Ok(vec![]))),Err(Error::NotRunning));
 }
+
+#[test]
+fn expired_drain_discards_queued_work_and_finalizes_tokens(){
+    use std::time::Instant;
+    let mut w=Worker::new([1;16],2,2,2).unwrap();
+    let a=w.register(Box::new(|_,_|panic!("must not dispatch after deadline"))).unwrap();
+    let b=w.register(Box::new(|_,_|panic!("must not dispatch after deadline"))).unwrap();
+    w.send(a,Message{request:Some(1),bytes:vec![1]}).unwrap();
+    w.send(b,Message{request:None,bytes:vec![]}).unwrap();
+    let token=w.cancellation(a,1).unwrap();
+    w.begin_drain_until(Instant::now());
+    assert_eq!(w.dispatch_one(a,&Cancellation::default()),Err(Error::NotRunning));
+    assert!(token.is_cancelled());
+    assert!(w.is_drained());
+    assert_eq!(w.poll_drain(),DrainStatus::TimedOut);
+    assert_eq!(w.poll_drain(),DrainStatus::TimedOut);
+    assert_eq!(w.dispatch_one(b,&Cancellation::default()),Err(Error::NotRunning));
+    assert_eq!(w.cancel_request(a,1),Err(Error::Missing));
+    w.stop(a).unwrap();
+    w.stop(b).unwrap();
+}
+#[test]
+fn drain_deadline_cannot_be_extended(){
+    use std::time::{Duration,Instant};
+    let mut w=Worker::new([1;16],1,1,1).unwrap();
+    let a=w.register(Box::new(|b,_|Ok(b.to_vec()))).unwrap();
+    w.send(a,Message{request:None,bytes:vec![]}).unwrap();
+    let now=Instant::now();
+    w.begin_drain_until(now);
+    w.begin_drain_until(now+Duration::from_secs(60));
+    assert_eq!(w.poll_drain(),DrainStatus::TimedOut);
+}
+#[test]
+fn graceful_completion_is_sticky(){
+    use std::time::Instant;
+    let mut w=Worker::new([1;16],1,1,1).unwrap();
+    assert_eq!(w.poll_drain(),DrainStatus::Accepting);
+    let a=w.register(Box::new(|b,_|Ok(b.to_vec()))).unwrap();
+    w.send(a,Message{request:Some(1),bytes:vec![1]}).unwrap();
+    let token=w.cancellation(a,1).unwrap();
+    w.begin_drain();
+    assert_eq!(w.poll_drain(),DrainStatus::Draining);
+    assert_eq!(w.dispatch_one(a,&Cancellation::default()),Ok(Some(vec![1])));
+    assert_eq!(w.poll_drain(),DrainStatus::Drained);
+    w.begin_drain_until(Instant::now());
+    assert_eq!(w.poll_drain(),DrainStatus::Drained);
+    token.cancel();
+    assert!(!token.is_cancelled());
+}
+#[test]
+fn empty_worker_at_deadline_is_graceful(){
+    let mut w=Worker::new([1;16],1,1,1).unwrap();
+    w.begin_drain_until(std::time::Instant::now());
+    assert_eq!(w.poll_drain(),DrainStatus::Drained);
+}
