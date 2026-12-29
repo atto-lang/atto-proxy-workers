@@ -13,5 +13,23 @@ pub fn register(&mut self,h:Handler)->Result<ScopedRef,Error>{let actor=self.hos
 pub fn send(&mut self,r:ScopedRef,m:Message)->Result<(),Error>{let a=self.check(r)?;let id=m.request;self.host.send(a,m)?;if let Some(id)=id{self.tokens.insert(id,(a,Cancellation::default()));}Ok(())}
 pub fn cancellation(&self,r:ScopedRef,id:u64)->Result<Cancellation,Error>{let a=self.check(r)?;self.tokens.get(&id).filter(|v|v.0==a).map(|v|v.1.clone()).ok_or(Error::Missing)}
 pub fn dispatch_one(&mut self,r:ScopedRef,c:&Cancellation)->Result<Option<Vec<u8>>,Error>{let a=self.check(r)?;let Some(m)=self.host.receive_leased(a)? else{return Ok(None)};let token=m.request().and_then(|id|self.tokens.remove(&id).map(|v|v.1));let c=token.as_ref().unwrap_or(c);let result=if c.is_cancelled(){Err(Error::Cancelled)}else{match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||self.handlers.get_mut(&a).ok_or(Error::Stale).and_then(|h|h(m.bytes(),c)))){Ok(result)=>result,Err(_)=>{c.cancel();self.host.stop(a)?;self.handlers.remove(&a);self.tokens.retain(|_,v|{if v.0==a{v.1.cancel();false}else{true}});return Err(Error::HandlerPanicked)}}};let completed=if token.is_some(){c.finish()}else{!c.is_cancelled()};if let Some(id)=m.request(){if !completed{self.host.cancel(a,id)?;}else{self.host.complete(a,id)?;}}if !completed{return Err(Error::Cancelled)}let b=result?;if b.len()>crate::MAX{return Err(Error::Limit)}Ok(Some(b))}
+/// Cancel a queued request and release its mailbox and pending charges immediately.
+/// A running handler must use its cooperative Cancellation token.
+pub fn cancel_request(&mut self,r:ScopedRef,id:u64)->Result<(),Error>{
+    let a=self.check(r)?;
+    let token=self.tokens.get(&id).filter(|v|v.0==a).map(|v|v.1.clone()).ok_or(Error::Missing)?;
+    self.host.cancel(a,id)?;
+    token.cancel();
+    self.tokens.remove(&id);
+    Ok(())
+}
 pub fn stop(&mut self,r:ScopedRef)->Result<(),Error>{let a=self.check(r)?;self.host.stop(a)?;self.handlers.remove(&a);self.tokens.retain(|_,v|{if v.0==a{v.1.cancel();false}else{true}});Ok(())}
+}
+
+/// Dropping a worker abandons outstanding work; externally held request tokens
+/// must become terminal before the handler and mailbox fields are destroyed.
+impl Drop for Worker {
+    fn drop(&mut self) {
+        for (_,token) in self.tokens.values() { token.cancel(); }
+    }
 }

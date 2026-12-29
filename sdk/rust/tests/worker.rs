@@ -14,3 +14,49 @@ use atto_proxy::{worker::*,host::{Message,Error}};
 
 #[test] fn stop_cancels_queued_tokens(){let mut w=Worker::new([1;16],2,2,2).unwrap();let a=w.register(Box::new(|b,_|Ok(b.to_vec()))).unwrap();let b=w.register(Box::new(|b,_|Ok(b.to_vec()))).unwrap();w.send(a,Message{request:Some(1),bytes:vec![]}).unwrap();w.send(b,Message{request:Some(2),bytes:vec![]}).unwrap();let ca=w.cancellation(a,1).unwrap();let cb=w.cancellation(b,2).unwrap();w.stop(a).unwrap();assert!(ca.is_cancelled());assert!(!cb.is_cancelled());assert!(w.cancellation(a,1).is_err());}
 #[test] fn panic_cancels_active_token(){let mut w=Worker::new([1;16],1,2,2).unwrap();let a=w.register(Box::new(|_,_|panic!("control"))).unwrap();w.send(a,Message{request:Some(1),bytes:vec![]}).unwrap();let c=w.cancellation(a,1).unwrap();assert_eq!(w.dispatch_one(a,&Cancellation::default()),Err(Error::HandlerPanicked));assert!(c.is_cancelled());}
+
+#[test]
+fn dropping_worker_finalizes_outstanding_tokens() {
+    let (completed, queued_a, queued_b) = {
+        let mut w=Worker::new([1;16],2,2,3).unwrap();
+        let a=w.register(Box::new(|b,_|Ok(b.to_vec()))).unwrap();
+        let b=w.register(Box::new(|b,_|Ok(b.to_vec()))).unwrap();
+        w.send(a,Message{request:Some(1),bytes:vec![1]}).unwrap();
+        let completed=w.cancellation(a,1).unwrap();
+        assert_eq!(w.dispatch_one(a,&Cancellation::default()),Ok(Some(vec![1])));
+        w.send(a,Message{request:Some(2),bytes:vec![2]}).unwrap();
+        w.send(b,Message{request:Some(3),bytes:vec![3]}).unwrap();
+        (completed,w.cancellation(a,2).unwrap(),w.cancellation(b,3).unwrap())
+    };
+    assert!(queued_a.is_cancelled());
+    assert!(queued_b.is_cancelled());
+    completed.cancel();
+    assert!(!completed.is_cancelled());
+}
+#[test]
+fn explicit_queued_cancellation_releases_capacity_and_preserves_fifo() {
+    let mut w=Worker::new([1;16],1,2,2).unwrap();
+    let a=w.register(Box::new(|b,_|Ok(b.to_vec()))).unwrap();
+    w.send(a,Message{request:Some(1),bytes:vec![1]}).unwrap();
+    w.send(a,Message{request:Some(2),bytes:vec![2]}).unwrap();
+    let cancelled=w.cancellation(a,1).unwrap();
+    w.cancel_request(a,1).unwrap();
+    assert!(cancelled.is_cancelled());
+    assert_eq!(w.cancel_request(a,1),Err(Error::Missing));
+    w.send(a,Message{request:Some(3),bytes:vec![3]}).unwrap();
+    assert_eq!(w.dispatch_one(a,&Cancellation::default()),Ok(Some(vec![2])));
+    assert_eq!(w.dispatch_one(a,&Cancellation::default()),Ok(Some(vec![3])));
+    assert_eq!(w.dispatch_one(a,&Cancellation::default()),Ok(None));
+}
+#[test]
+fn explicit_cancel_preserves_other_actor_requests() {
+    let mut w=Worker::new([1;16],2,1,2).unwrap();
+    let a=w.register(Box::new(|b,_|Ok(b.to_vec()))).unwrap();
+    let b=w.register(Box::new(|b,_|Ok(b.to_vec()))).unwrap();
+    w.send(a,Message{request:Some(1),bytes:vec![1]}).unwrap();
+    w.send(b,Message{request:Some(2),bytes:vec![2]}).unwrap();
+    let second=w.cancellation(b,2).unwrap();
+    w.cancel_request(a,1).unwrap();
+    assert!(!second.is_cancelled());
+    assert_eq!(w.dispatch_one(b,&Cancellation::default()),Ok(Some(vec![2])));
+}
