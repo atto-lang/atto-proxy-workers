@@ -311,12 +311,23 @@ impl PersistentExecutor{
         let stop=Arc::new(AtomicBool::new(false));
         let stop_thread=Arc::clone(&stop);
         let (results,rx)=mpsc::sync_channel(result_capacity);
+        let (control_tx,controls)=mpsc::sync_channel::<ControlRequest>(1);
         let thread=thread::Builder::new().spawn(move||{
             let mut executor=self;
             let fallback=Cancellation::default();
             let mut pending=None;
             loop{
                 if stop_thread.load(Ordering::Acquire){break}
+                // Service one management command even under output backpressure.
+                // Recheck the queue before sleeping; coalesced wakes are hints.
+                let handled=match controls.try_recv(){
+                    Ok(request)=>{
+                        let result=executor.apply_control(request.command);
+                        let _=request.reply.send(result);
+                        true
+                    },
+                    Err(_)=>false,
+                };
                 if pending.is_none(){
                     pending=executor.wait_next(max_outstanding,&fallback,Instant::now());
                 }
@@ -329,14 +340,33 @@ impl PersistentExecutor{
                 }
                 // A producer, completion, consumer credit, or stop request
                 // publishes its state before sending a coalescing wake.
+                if handled{continue}
                 if executor.wake_rx.recv().is_err(){break}
             }
             (executor,pending)
         }).map_err(|_|ExecutorError::SpawnFailed)?;
-        Ok(RunningExecutor{stop,wake,rx,thread:Some(thread)})
+        Ok(RunningExecutor{stop,wake,rx,control_tx,thread:Some(thread)})
+    }
+    fn apply_control(&mut self,command:ControlCommand)->EResult<ControlReply>{
+        match command{
+            ControlCommand::Snapshot=>Ok(ControlReply::Snapshot(self.snapshot())),
+            ControlCommand::ScaleUp=>Ok(ControlReply::Worker(self.scale_up()?)),
+            ControlCommand::Register{worker,handler}=>{
+                let actor=self.register(&worker,handler)?;
+                let producer=self.producer(&actor)?;
+                Ok(ControlReply::Actor{actor,producer})
+            },
+            ControlCommand::BeginDrain{worker,deadline}=>{
+                self.begin_scale_down(&worker,deadline)?;
+                Ok(ControlReply::DrainStarted)
+            },
+            ControlCommand::PollDrain{worker}=>Ok(ControlReply::Drain(self.poll_scale_down(&worker)?)),
+            ControlCommand::FinishDrain{worker}=>Ok(ControlReply::Drain(self.finish_scale_down(&worker)?)),
+        }
     }
     pub fn begin_scale_down(&mut self,r:&ExecutorWorkerRef,deadline:Instant)->EResult<()>{
-        self.slot(r)?.idle()?.begin_drain_until(deadline);Ok(())
+        // Close admission even during execution; polling/retirement still require idle.
+        self.slot(r)?.mailbox()?.begin_drain_until(deadline);Ok(())
     }
     pub fn poll_scale_down(&mut self,r:&ExecutorWorkerRef)->EResult<DrainStatus>{
         Ok(self.slot(r)?.idle()?.poll_drain())
@@ -358,11 +388,50 @@ pub struct StoppedExecutor{
     pub executor:PersistentExecutor,
     pub buffered:Vec<ExecutorEvent>,
 }
+/// Trusted in-process control plane. No wire protocol or arbitrary callbacks.
+pub enum ControlCommand{
+    Snapshot,ScaleUp,
+    Register{worker:ExecutorWorkerRef,handler:Handler},
+    BeginDrain{worker:ExecutorWorkerRef,deadline:Instant},
+    PollDrain{worker:ExecutorWorkerRef},
+    FinishDrain{worker:ExecutorWorkerRef},
+}
+pub enum ControlReply{
+    Snapshot(ExecutorSnapshot),Worker(ExecutorWorkerRef),
+    Actor{actor:ExecutorActorRef,producer:Producer},
+    DrainStarted,Drain(DrainStatus),
+}
+struct ControlRequest{
+    command:ControlCommand,reply:SyncSender<EResult<ControlReply>>,
+}
+#[derive(Clone)]
+pub struct ControlHandle{
+    tx:SyncSender<ControlRequest>,wake:SyncSender<()>,stop:Arc<AtomicBool>,
+}
+impl ControlHandle{
+    /// Bounded nonblocking submission. Full means the operation was not
+    /// accepted. On success keep the receipt: timing out while waiting is
+    /// not cancellation. A disconnected receipt can mean shutdown or panic;
+    /// reconcile state rather than blindly replaying a mutation.
+    pub fn try_submit(&self,command:ControlCommand)->EResult<Receiver<EResult<ControlReply>>>{
+        if self.stop.load(Ordering::Acquire){return Err(ExecutorError::Disconnected)}
+        let (reply,receipt)=mpsc::sync_channel(1);
+        match self.tx.try_send(ControlRequest{command,reply}){
+            Ok(())=>{let _=self.wake.try_send(());Ok(receipt)},
+            Err(TrySendError::Full(_))=>Err(ExecutorError::Busy),
+            Err(TrySendError::Disconnected(_))=>Err(ExecutorError::Disconnected),
+        }
+    }
+}
 pub struct RunningExecutor{
     stop:Arc<AtomicBool>,wake:SyncSender<()>,rx:Receiver<ExecutorEvent>,
+    control_tx:SyncSender<ControlRequest>,
     thread:Option<JoinHandle<(PersistentExecutor,Option<ExecutorEvent>)>>,
 }
 impl RunningExecutor{
+    pub fn control(&self)->ControlHandle{
+        ControlHandle{tx:self.control_tx.clone(),wake:self.wake.clone(),stop:Arc::clone(&self.stop)}
+    }
     pub fn recv_timeout(&self,timeout:Duration)->Result<ExecutorEvent,RecvTimeoutError>{
         let event=self.rx.recv_timeout(timeout)?;
         let _=self.wake.try_send(());
