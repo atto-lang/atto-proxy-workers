@@ -1,0 +1,5 @@
+# Worker slot for one restore token
+
+An authenticated restore owner is not an execution identity. Bind a unique authenticated worker identity to the immutable restore token and expected worker generation. Only a vacant uncommitted slot can be acquired, with a checked non-wrapping successor. Commit must validate generation and worker inside the same transaction as the reference effect. Abort requires matching worker and generation plus trusted quiescence; never clear a committed effect. No automatic timeout takeover. Same worker credential reuse remains outside this model; production must use individually authenticated worker capabilities, fence the effect sink, and bind the outer restore lock to slot completion/quiescence. The SQLite row is the only effect in this reference; a real filesystem restore requires a separately enforced atomic/fenced installation protocol. No rollback-resistance claim.
+
+Independent local SQLite model: 11 states, 1188 transitions, 64 races, 12 abrupt child process exits. Mutation divergences 8 occupied-slot takeover, 8 wrong worker, 16 stale generation, 4 missing quiescence. SMT 8 UNSAT and 4 SAT controls. Rust integration pending.

@@ -1,0 +1,31 @@
+name: Shared framed session credit fence
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  session:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: sdk/golang/go.mod
+          cache: false
+      - run: go test -v ./...
+        working-directory: sdk/golang
+      - run: go test -race -count=100 -run '^TestSharedPipePoison$'
+        working-directory: sdk/golang
+      - run: |
+          set -eu
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Isdk/cpp/include sdk/cpp/tests/credit_ledger_session.cpp -o /tmp/session
+          /tmp/session
+          c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -no-pie -Isdk/cpp/include sdk/cpp/tests/credit_ledger_session.cpp -o /tmp/session-san
+          /tmp/session-san
+      - run: |
+          sudo apt-get update && sudo apt-get install -y z3
+          result=$(z3 -smt2 conformance/formal/credit-ledger-session.smt2)
+          printf '%s\n' "$result"
+          test "$result" = "$(printf 'unsat\n%.0s' 1 2 3 4 5 6; printf 'sat\n%.0s' 1 2 3)"

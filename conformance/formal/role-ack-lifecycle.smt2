@@ -1,0 +1,41 @@
+(set-logic QF_LIA)
+; Abstract session configuration. Mode 0 = legacy, 1 = authenticated.
+; Role 0 = initiator, 1 = responder; key identity is a symbolic role.
+; Freshness, unforgeability, authenticated context and trusted role are assumptions.
+(declare-const mode Int)
+(declare-const role Int)
+(declare-const key Int)
+(declare-const streams Int)
+(declare-const poison Bool)
+(declare-const config Bool)
+(declare-const close Bool)
+(declare-const local Int)
+(declare-const valid Bool)
+(declare-const mac Bool)
+(declare-const context Bool)
+(declare-const signer Int)
+(define-fun inv ((m Int)(r Int)(k Int)) Bool
+ (or (= m 0) (and (= m 1) (or (= r 0)(= r 1)) (= k (- 1 r)))))
+(assert (inv mode role key))
+(assert (>= streams 0))
+(assert (not (and config close)))
+(define-fun enable () Bool (and config (= mode 0) (= streams 0) (not poison) valid (or (= local 0)(= local 1))))
+(define-fun mn () Int (ite enable 1 mode))
+(define-fun rn () Int (ite enable local role))
+(define-fun kn () Int (ite enable (- 1 local) key))
+(define-fun pn () Bool (or poison close))
+(define-fun accept () Bool (and (= mode 1) (not poison) mac context (= signer key)))
+(define-fun raw () Bool (and (= mode 0) (not poison)))
+; Induction, immutable role/key, no late enable, no reflection, no old context,
+; terminal poison, and raw bypass exclusion.
+(push)(assert (not (inv mn rn kn)))(check-sat)(pop)
+(push)(assert (= mode 1))(assert (or (distinct mn mode)(distinct rn role)(distinct kn key)))(check-sat)(pop)
+(push)(assert enable)(assert (> streams 0))(check-sat)(pop)
+(push)(assert accept)(assert (= signer role))(check-sat)(pop)
+(push)(assert accept)(assert (not context))(check-sat)(pop)
+(push)(assert poison)(assert (or (not pn) enable accept))(check-sat)(pop)
+(push)(assert (= mode 1))(assert raw)(check-sat)(pop)
+; Witnesses for weakened peer-key selection, context guard, repeat-enable guard.
+(push)(assert (= mode 1))(assert (not poison))(assert mac)(assert context)(assert (= signer role))(check-sat)(pop)
+(push)(assert (= mode 1))(assert (not poison))(assert mac)(assert (= signer key))(assert (not context))(check-sat)(pop)
+(push)(assert (= mode 1))(assert config)(assert valid)(assert (= streams 0))(assert (not poison))(assert (= local (- 1 role)))(check-sat)(pop)

@@ -1,0 +1,3 @@
+# Retirement acknowledgement
+
+Distinct HMAC domain `atto.listener.dlq.retire.ack.v1` + NUL + source and destination IDs + positive i64 floor. Destination signs its committed current floor, regenerable after restart. Source verifies policy, domain and local retired ceiling, then advances acknowledgement monotonically; older valid acknowledgements are harmless. Acknowledgement is evidence of reported committed destination progress from a trusted key holder, not rollback resistance or independent proof of durable storage. Migration starts acknowledgement at zero, no automatic deletion, no v2 activation. Offline migration required. Rust execution pending.

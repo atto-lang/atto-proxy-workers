@@ -13,4 +13,234 @@ jobs:
       - run: git rev-parse HEAD HEAD^{tree}
       - run: python3 reference/listener/lease_model.py
       - run: python3 reference/listener/verify_delivery.py
+      - run: python3 reference/listener/verify_usage.py
+      - run: python3 reference/listener/verify_retry.py
+      - run: python3 reference/listener/verify_dispatch_capacity.py
+      - run: python3 reference/listener/verify_recovery.py
+      - run: python3 reference/listener/verify_dlq_dispatch.py
+      - run: python3 reference/listener/verify_shared_dispatch.py
+      - run: python3 reference/listener/verify_scheduler.py
+      - run: python3 reference/listener/verify_subscription.py
+      - run: python3 reference/listener/verify_shared_subscription.py
+      - run: python3 reference/listener/verify_destination.py
+      - run: |
+          cd reference/listener
+          python3 -c 'import verify_destination_schema as v; from pathlib import Path; s=Path("destination.rs").read_text(); assert all(q in s for q in (v.ROSTER,v.SCHEMA,v.COLUMN,v.RENAME,v.VALID))'
+          TMPDIR=/dev/shm python3 verify_destination_schema.py
+      - run: python3 reference/listener/verify_explicit_install.py
+      - run: python3 reference/listener/verify_destination_usage.py
+      - run: python3 reference/listener/verify_sequence.py
+      - run: python3 reference/listener/verify_fence_crash.py
+      - name: Install Z3
+        run: sudo apt-get update && sudo apt-get install -y z3
+      - name: Check incarnation safety and controls
+        run: |
+          z3 -smt2 conformance/formal/incarnation_rollover.smt2 > /tmp/atto-incarnation-proof.txt
+          cat /tmp/atto-incarnation-proof.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-incarnation-proof.txt").read_text().split() == ["unsat"]*10 + ["sat"]*3'
+      - name: Verify fixed-width lease tuple encoding
+        run: |
+          z3 -smt2 conformance/formal/tuple_encoding.smt2 > /tmp/atto-tuple-proof.txt
+          cat /tmp/atto-tuple-proof.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-tuple-proof.txt").read_text().split() == ["unsat"]*5 + ["sat"]*2'
+      - run: node conformance/formal/prefix-retirement.mjs
+      - name: Check abstract prefix retirement induction
+        run: |
+          z3 -smt2 conformance/formal/prefix_retirement_induction.smt2 > /tmp/atto-prefix-proof.txt
+          cat /tmp/atto-prefix-proof.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-prefix-proof.txt").read_text().split() == ["unsat"]*6 + ["sat"]*3'
+      - run: python3 reference/listener/verify_retirement_ack.py
+      - run: python3 reference/listener/verify_destination_retirement.py
+      - run: python3 reference/listener/verify_retirement_window.py
+      - run: python3 reference/listener/verify_checkpoint_gate.py
+      - name: Verify live gate SQL and transaction reference
+        run: |
+          python3 -c 'from pathlib import Path; import sys; sys.path.insert(0,"reference/listener"); import verify_live_gate as v; s=Path("reference/listener/checkpoint.rs").read_text(); assert all(q in s for q in (v.SCHEMA,v.READ,v.ACTIVATE))'
+          python3 reference/listener/verify_live_gate.py
+      - run: python3 reference/listener/verify_gate_roster.py
+      - name: Verify live checkpoint gate induction
+        run: |
+          z3 -smt2 conformance/formal/live_gate.smt2 > /tmp/atto-live-gate.txt
+          cat /tmp/atto-live-gate.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-live-gate.txt").read_text().split() == ["unsat"]*6 + ["sat"]*3'
+      - name: Verify external checkpoint anchor CAS contract
+        run: |
+          z3 -smt2 conformance/formal/anchor_cas.smt2 > /tmp/atto-anchor-cas.txt
+          cat /tmp/atto-anchor-cas.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-anchor-cas.txt").read_text().split() == ["unsat"]*7 + ["sat"]*3'
+      - run: python3 conformance/formal/restore_lock.py
+      - name: Verify restore publication serialization
+        run: |
+          z3 -smt2 conformance/formal/restore_lock.smt2 > /tmp/atto-restore-lock.txt
+          cat /tmp/atto-restore-lock.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-restore-lock.txt").read_text().split() == ["unsat"]*8 + ["sat"]*4'
+      - run: python3 conformance/formal/restore_owner_recovery.py
+      - name: Verify restore owner recovery
+        run: |
+          z3 -smt2 conformance/formal/restore_owner_recovery.smt2 > /tmp/atto-restore-owner.txt
+          cat /tmp/atto-restore-owner.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-restore-owner.txt").read_text().split() == ["unsat"]*7 + ["sat"]*4'
+      - run: python3 conformance/formal/worker_slot.py
+      - name: Verify restore worker slot safety
+        run: |
+          z3 -smt2 conformance/formal/worker_slot.smt2 > /tmp/atto-worker-slot.txt
+          cat /tmp/atto-worker-slot.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-worker-slot.txt").read_text().split() == ["unsat"]*8 + ["sat"]*4'
+      - run: python3 conformance/formal/composed_restore.py
+      - name: Verify composed restore and worker transaction invariants
+        run: |
+          z3 -smt2 conformance/formal/composed_restore.smt2 > /tmp/atto-composed-restore.txt
+          cat /tmp/atto-composed-restore.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-composed-restore.txt").read_text().split() == ["unsat"]*10 + ["sat"]*5'
+      - run: python3 conformance/formal/atomic_install.py
+      - name: Verify atomic install abstract transition contract
+        run: |
+          z3 -smt2 conformance/formal/atomic_install.smt2 > /tmp/atto-atomic-install.txt
+          cat /tmp/atto-atomic-install.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-atomic-install.txt").read_text().split() == ["unsat"]*7 + ["sat"]*4'
+      - run: TMPDIR=/dev/shm python3 conformance/formal/provisioned_install.py
+      - name: Verify provisioned snapshot contract
+        run: |
+          z3 -smt2 conformance/formal/provisioned_install.smt2 > /tmp/atto-provisioned-install.txt
+          cat /tmp/atto-provisioned-install.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-provisioned-install.txt").read_text().split() == ["unsat"]*7 + ["sat"]*3'
+      - run: TMPDIR=/dev/shm python3 conformance/formal/bootstrap_recovery.py
+      - name: Verify bootstrap recovery safety
+        run: |
+          z3 -smt2 conformance/formal/bootstrap_recovery.smt2 > /tmp/atto-bootstrap-recovery.txt
+          cat /tmp/atto-bootstrap-recovery.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-bootstrap-recovery.txt").read_text().split() == ["unsat"]*8 + ["sat"]*4'
+      - run: TMPDIR=/dev/shm python3 conformance/formal/runtime_seal.py
+      - name: Verify sealed runtime admission
+        run: |
+          z3 -smt2 conformance/formal/runtime_seal.smt2 > /tmp/atto-runtime-seal.txt
+          cat /tmp/atto-runtime-seal.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-runtime-seal.txt").read_text().split() == ["unsat"]*6 + ["sat"]*5'
+      - run: TMPDIR=/dev/shm python3 conformance/formal/freshness.py
+      - name: Verify trusted anchor startup reservation
+        run: |
+          z3 -smt2 conformance/formal/freshness.smt2 > /tmp/atto-freshness.txt
+          cat /tmp/atto-freshness.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-freshness.txt").read_text().split() == ["unsat"]*8 + ["sat"]*4'
+      - run: TMPDIR=/dev/shm python3 conformance/formal/shared_anchor.py
+      - name: Verify concurrent anchor reservation
+        run: |
+          z3 -smt2 conformance/formal/shared_anchor.smt2 > /tmp/atto-shared-anchor.txt
+          cat /tmp/atto-shared-anchor.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-shared-anchor.txt").read_text().split() == ["unsat"]*8 + ["sat"]*3'
+      - run: TMPDIR=/dev/shm python3 conformance/formal/anchor_v2.py
+      - name: Verify fail-closed anchor schema migration
+        run: |
+          z3 -smt2 conformance/formal/anchor_v2.smt2 > /tmp/atto-anchor-v2.txt
+          cat /tmp/atto-anchor-v2.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-anchor-v2.txt").read_text().split() == ["unsat"]*8 + ["sat"]*3'
+      - run: TMPDIR=/dev/shm python3 conformance/formal/writer_gate.py
+      - name: Verify writer admission barrier
+        run: |
+          z3 -smt2 conformance/formal/writer_gate.smt2 > /tmp/atto-writer-gate.txt
+          cat /tmp/atto-writer-gate.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-writer-gate.txt").read_text().split() == ["unsat"]*7 + ["sat"]*2'
+      - run: TMPDIR=/dev/shm python3 conformance/formal/anchor_v3.py
+      - run: TMPDIR=/dev/shm python3 conformance/formal/verify_v3_runtime.py
+      - name: Verify V3 anchor schema and lock binding
+        run: |
+          z3 -smt2 conformance/formal/anchor_v3.smt2 > /tmp/atto-anchor-v3.txt
+          cat /tmp/atto-anchor-v3.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-anchor-v3.txt").read_text().split() == ["unsat"]*8 + ["sat"]*3'
+      - run: TMPDIR=/dev/shm python3 conformance/formal/fifo_writer.py
+      - run: TMPDIR=/dev/shm python3 conformance/formal/fifo_races.py
+      - name: Verify bounded FIFO writer queue
+        run: |
+          z3 -smt2 conformance/formal/fifo_writer.smt2 > /tmp/atto-fifo-writer.txt
+          cat /tmp/atto-fifo-writer.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-fifo-writer.txt").read_text().split() == ["unsat"]*9 + ["sat"]*4'
+      - run: TMPDIR=/dev/shm python3 conformance/formal/fifo_fence.py
+      - name: Verify FIFO lock composition
+        run: |
+          z3 -smt2 conformance/formal/fifo_fence.smt2 > /tmp/atto-fifo-fence.txt
+          cat /tmp/atto-fifo-fence.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-fifo-fence.txt").read_text().split() == ["unsat"]*8 + ["sat"]*3'
+      - name: Verify destination schema transition
+        run: |
+          z3 -smt2 conformance/formal/destination_schema.smt2 > /tmp/atto-dest-schema.txt
+          cat /tmp/atto-dest-schema.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-dest-schema.txt").read_text().split() == ["unsat"]*7 + ["sat"]*3'
+      - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_completion.py
+      - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_races.py
+      - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_retirement.py
+      - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_auth.py
+      - name: Verify authenticated writer migration invariants
+        run: |
+          z3 -smt2 conformance/formal/writer_auth.smt2 > /tmp/atto-writer-auth.txt
+          cat /tmp/atto-writer-auth.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-writer-auth.txt").read_text().split() == ["unsat"]*8 + ["sat"]*4'
+      - name: Verify writer retirement invariants
+        run: |
+          z3 -smt2 conformance/formal/writer_retirement.smt2 > /tmp/atto-writer-retire.txt
+          cat /tmp/atto-writer-retire.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-writer-retire.txt").read_text().split() == ["unsat"]*8 + ["sat"]*4'
+      - name: Verify atomic writer completion
+        run: |
+          z3 -smt2 conformance/formal/atomic_writer_completion.smt2 > /tmp/atto-atomic-writer.txt
+          cat /tmp/atto-atomic-writer.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-atomic-writer.txt").read_text().split() == ["unsat"]*9 + ["sat"]*4'
+      - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_authority.py
+      - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_scoped.py
+      - run: TMPDIR=/dev/shm python3 reference/listener/verify_worker_rekey.py
+      - run: TMPDIR=/dev/shm python3 reference/listener/verify_writer_ticket.py
+      - name: Verify per-ticket worker authority
+        run: |
+          z3 -smt2 conformance/formal/writer_ticket.smt2 > /tmp/atto-writer-ticket.txt
+          cat /tmp/atto-writer-ticket.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-writer-ticket.txt").read_text().split() == ["unsat"]*7 + ["sat"]*3'
+      - name: Verify atomic worker rekey
+        run: |
+          z3 -smt2 conformance/formal/worker_rekey.smt2 > /tmp/atto-worker-rekey.txt
+          cat /tmp/atto-worker-rekey.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-worker-rekey.txt").read_text().split() == ["unsat"]*7 + ["sat"]*3'
+      - name: Verify scoped writer authority
+        run: |
+          z3 -smt2 conformance/formal/writer_scoped.smt2 > /tmp/atto-writer-scoped.txt
+          cat /tmp/atto-writer-scoped.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-writer-scoped.txt").read_text().split() == ["unsat"]*7 + ["sat"]*3'
+      - name: Verify generation-bound writer authority
+        run: |
+          z3 -smt2 conformance/formal/writer_authority.smt2 > /tmp/atto-writer-authority.txt
+          cat /tmp/atto-writer-authority.txt
+          python3 -c 'from pathlib import Path; assert Path("/tmp/atto-writer-authority.txt").read_text().split() == ["unsat"]*8 + ["sat"]*4'
+      - run: node conformance/formal/bounded-destination-retirement.mjs
+      - name: Prove retirement watermark induction (abstract)
+        run: |
+          set -euo pipefail
+          test "$(git hash-object conformance/formal/retirement_watermark_induction.smt2)" = 441611758084470c26e7eeb8c8217086f3bdb817
+          timeout 30s z3 -smt2 conformance/formal/retirement_watermark_induction.smt2 > "$RUNNER_TEMP/retirement-watermark.txt" 2> "$RUNNER_TEMP/retirement-watermark.err"
+          test ! -s "$RUNNER_TEMP/retirement-watermark.err"
+          cat "$RUNNER_TEMP/retirement-watermark.txt"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat sat sat sat sat sat | diff - "$RUNNER_TEMP/retirement-watermark.txt"
+      - name: Prove retirement accounting induction (abstract)
+        run: |
+          set -euo pipefail
+          test "$(git hash-object conformance/formal/retirement_accounting_induction.smt2)" = 6bbe97236f7392268187081de28138b4f7d4ae80
+          timeout 30s z3 -smt2 conformance/formal/retirement_accounting_induction.smt2 > "$RUNNER_TEMP/retirement-accounting.txt" 2> "$RUNNER_TEMP/retirement-accounting.err"
+          test ! -s "$RUNNER_TEMP/retirement-accounting.err"
+          cat "$RUNNER_TEMP/retirement-accounting.txt"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat sat sat sat sat sat sat | diff - "$RUNNER_TEMP/retirement-accounting.txt"
+      - name: Prove retirement scanner induction (abstract)
+        run: |
+          set -euo pipefail
+          test "$(git hash-object conformance/formal/retirement_scan_induction.smt2)" = 3668b91825b1d966e958226a8916f4d2f6d97d4a
+          timeout 30s z3 -smt2 conformance/formal/retirement_scan_induction.smt2 > "$RUNNER_TEMP/retirement-scan.txt" 2> "$RUNNER_TEMP/retirement-scan.err"
+          test ! -s "$RUNNER_TEMP/retirement-scan.err"
+          cat "$RUNNER_TEMP/retirement-scan.txt"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat sat sat sat sat sat | diff - "$RUNNER_TEMP/retirement-scan.txt"
+      - run: node conformance/formal/retirement-byte-budget.mjs
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - run: node --experimental-sqlite reference/listener/verify_retirement_budget_crash.mjs
+      - run: node --experimental-sqlite reference/listener/verify_source_retirement_kill.mjs
+      - name: Verify exact SQLite canonical sequence range refinement
+        run: |
+          test "$(git hash-object reference/listener/verify_retirement_sequence_order.mjs)" = 7c7bd8ac15c0f23fe2d33864fbfe5964239e276c
+          node --experimental-sqlite reference/listener/verify_retirement_sequence_order.mjs
       - run: cargo test --manifest-path reference/listener/Cargo.toml

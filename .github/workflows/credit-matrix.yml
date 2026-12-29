@@ -1,0 +1,19 @@
+name: Streaming credit parity
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  credit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and compare
+        run: |
+          set -eu
+          mkdir -p /tmp/credit-classes
+          javac -Xlint:all -Werror -d /tmp/credit-classes sdk/java/src/main/java/org/attolang/proxy/Credit.java sdk/java/src/test/java/org/attolang/proxy/CreditProbe.java
+          c++ -std=c++20 -Wall -Wextra -Werror -Isdk/cpp/include sdk/cpp/tests/credit_probe.cpp -o /tmp/credit-probe
+          python3 conformance/integration/credit_matrix.py '{"cpp":["/tmp/credit-probe"],"java":["java","-cp","/tmp/credit-classes","org.attolang.proxy.CreditProbe"]}'

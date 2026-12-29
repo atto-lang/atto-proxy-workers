@@ -1,0 +1,5 @@
+# Frame boundary argument and failure atomicity
+
+For a 32-bit unsigned big-endian length n = 65536*h + l, with h,l in 0..65535, admission 1 <= n <= 1048576 is equivalent to (h=0 and l>0) or (1<=h<=15) or (h=16 and l=0). All other intervals reject. This algebraic partition proves the predicate equivalence, not arbitrary implementation behavior. The Go test exercises the real decoder on every high word and low representatives 0,1,65535, including signed/unsigned boundaries; 196608 cases, 48 admitted to body read, 196560 rejected without body read, locally executed against source blob 5f9f4f6a6a24ca7df5b4f3d39d31a5cf0daf4068 and test blob 368040348249ed4a9309e08abc4e17ce27c0b76c.
+
+Once a transport read or write fails, frame alignment cannot be assumed. Close/discard that connection; never retry on the same stream. Local invalid send arguments can be rejected before I/O without poisoning. Rust Connection now enforces this fail-closed rule and includes regressions; Rust execution pending. Raw framing primitives remain caller-managed. JSON and authentication are separate layers. No full six-SDK protocol or actor isolation claim.

@@ -1,0 +1,3 @@
+# Shared dispatch budget
+
+Normal and dead-letter leases share the persisted count limit and a new independent active-payload byte limit (default retained-byte limit). Both claim paths check inside BEGIN IMMEDIATE before reading payload bytes. Reopen rejects combined usage above the policy; stop old coordinators before migration. Existing leases expire at the exclusive deadline. This is a logical lease and payload cap, not physical memory or external execution. New oversized payloads are rejected before reservation; offline migration refuses unfinished rows exceeding the new active-byte cap. Confirmed historical tombstones remain valid. No fairness, authenticated receipts or worker cancellation guarantee. SQL checker enumerates synthetic states; Rust build pending.
