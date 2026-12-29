@@ -147,3 +147,48 @@ fn actor_panic_discards_work_admitted_during_execution(){
     assert_eq!(e.try_start(&w,&Cancellation::default()),Ok(true));
     assert_eq!(collect(&mut e,&w).result,Ok(Some(vec![3])));
 }
+
+fn next_event(e:&mut PersistentExecutor,max:usize)->Completion{
+    use atto_proxy::executor::ExecutorEvent;
+    match e.wait_next(max,&Cancellation::default(),Instant::now()+Duration::from_secs(5)){
+        Some(ExecutorEvent::Completion(c))=>c,
+        other=>panic!("expected completion, got {other:?}"),
+    }
+}
+#[test]
+fn event_driver_dispatches_without_manual_pump_and_preserves_fifo(){
+    let mut e=executor();let w=e.scale_up().unwrap();
+    let a=e.register(&w,Box::new(|b,_|Ok(b.to_vec()))).unwrap();
+    for i in 1..=4{e.send(&a,msg(i,i as u8)).unwrap();}
+    for i in 1..=4{assert_eq!(next_event(&mut e,1).result,Ok(Some(vec![i])));}
+    assert!(e.wait_next(1,&Cancellation::default(),Instant::now()+Duration::from_secs(1)).is_none());
+}
+#[test]
+fn event_driver_collects_fast_peer_and_handles_coalesced_notifications(){
+    let mut e=executor();let slow=e.scale_up().unwrap();let fast=e.scale_up().unwrap();
+    let (release,wait)=mpsc::channel();
+    let a=e.register(&slow,Box::new(move|_,_|{wait.recv_timeout(Duration::from_secs(10)).unwrap();Ok(vec![1])})).unwrap();
+    let b=e.register(&fast,Box::new(|v,_|Ok(v.to_vec()))).unwrap();
+    e.send(&a,msg(1,1)).unwrap();e.send(&b,msg(1,2)).unwrap();e.send(&b,msg(2,3)).unwrap();
+    assert_eq!(next_event(&mut e,2).result,Ok(Some(vec![2])));
+    assert_eq!(next_event(&mut e,2).result,Ok(Some(vec![3])));
+    assert_eq!(e.snapshot().outstanding,1);
+    assert!(e.wait_next(2,&Cancellation::default(),Instant::now()+Duration::from_millis(5)).is_none());
+    assert_eq!(e.snapshot().outstanding,1);
+    release.send(()).unwrap();
+    assert_eq!(next_event(&mut e,2).result,Ok(Some(vec![1])));
+}
+#[test]
+fn event_driver_collects_all_ready_results_even_with_one_wake_slot(){
+    let mut e=executor();let a=e.scale_up().unwrap();let b=e.scale_up().unwrap();
+    let ar=e.register(&a,Box::new(|v,_|Ok(v.to_vec()))).unwrap();
+    let br=e.register(&b,Box::new(|v,_|Ok(v.to_vec()))).unwrap();
+    let c=Cancellation::default();
+    for round in 1..=32{
+        e.send(&ar,msg(round,1)).unwrap();e.send(&br,msg(round,2)).unwrap();
+        assert_eq!(e.pump(2,&c).len(),2);
+        let mut values=vec![next_event(&mut e,2).result.unwrap().unwrap()[0],next_event(&mut e,2).result.unwrap().unwrap()[0]];
+        values.sort();assert_eq!(values,vec![1,2]);
+    }
+    assert_eq!(e.snapshot().outstanding,0);
+}

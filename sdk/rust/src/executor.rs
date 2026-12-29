@@ -4,7 +4,7 @@
 use crate::{host::{Error,Message},pool::PoolLimits,supervisor::{Supervisor,SupervisedRef},
     worker::{Cancellation,DrainStatus,Handler}};
 use std::{collections::BTreeMap,panic::{catch_unwind,AssertUnwindSafe},
-    sync::{Arc,Mutex,mpsc::{self,Receiver,SyncSender,TryRecvError,TrySendError}},thread::{self,JoinHandle},time::Instant};
+    sync::{Arc,Mutex,mpsc::{self,Receiver,SyncSender,TryRecvError,TrySendError,RecvTimeoutError}},thread::{self,JoinHandle},time::Instant};
 
 #[derive(Clone,Debug)]
 pub struct ExecutorWorkerRef{owner:Arc<()>,id:u64}
@@ -23,18 +23,42 @@ pub struct ExecutorSnapshot{pub workers:usize,pub outstanding:usize,pub quaranti
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum State{Idle,Outstanding,Quarantined}
 struct Command{actor:ExecutorActorRef,fallback:Cancellation}
+/// Publish result before signalling. A full wake channel already contains
+/// a notification. On thread exit close the result channel before signalling.
+struct Publisher{
+    results:Option<SyncSender<Completion>>,
+    wake:SyncSender<()>,
+}
+impl Publisher{
+    fn notify(&self){let _=self.wake.try_send(());}
+    fn publish(&self,result:Completion)->bool{
+        let sent=self.results.as_ref().expect("live publisher").send(result).is_ok();
+        self.notify();
+        sent
+    }
+}
+impl Drop for Publisher{
+    fn drop(&mut self){drop(self.results.take());self.notify();}
+}
+#[derive(Debug)]
+pub enum ExecutorEvent{
+    Completion(Completion),
+    WorkerError{worker:ExecutorWorkerRef,error:ExecutorError},
+    SubmissionErrors(Vec<(ExecutorWorkerRef,ExecutorError)>),
+}
 struct Slot{
     supervisor:Arc<Mutex<Supervisor>>,
     tx:Option<SyncSender<Command>>,rx:Receiver<Completion>,
     thread:Option<JoinHandle<()>>,state:State,
 }
 impl Slot{
-    fn new(supervisor:Supervisor)->EResult<Self>{
+    fn new(supervisor:Supervisor,wake:SyncSender<()>)->EResult<Self>{
         let supervisor=Arc::new(Mutex::new(supervisor));
         let shared=Arc::clone(&supervisor);
         let (tx,commands)=mpsc::sync_channel::<Command>(1);
         let (results,rx)=mpsc::sync_channel::<Completion>(1);
         let thread=thread::Builder::new().spawn(move||{
+            let publisher=Publisher{results:Some(results),wake};
             while let Ok(command)=commands.recv(){
                 let result=catch_unwind(AssertUnwindSafe(||{
                     let prepared={
@@ -59,7 +83,7 @@ impl Slot{
                     }
                 };
                 let fatal=matches!(result,Err(ExecutorError::WorkerPanicked|ExecutorError::Quarantined));
-                if results.send(Completion{actor:command.actor,result}).is_err()||fatal{break}
+                if !publisher.publish(Completion{actor:command.actor,result})||fatal{break}
             }
         }).map_err(|_|ExecutorError::SpawnFailed)?;
         Ok(Self{supervisor,tx:Some(tx),rx,thread:Some(thread),state:State::Idle})
@@ -95,13 +119,15 @@ impl Drop for Slot{
 }
 pub struct PersistentExecutor{
     owner:Arc<()>,session:[u8;16],limits:PoolLimits,
-    next:u64,cursor:u64,slots:BTreeMap<u64,Slot>,
+    next:u64,cursor:u64,completion_cursor:u64,slots:BTreeMap<u64,Slot>,
+    wake_tx:SyncSender<()>,wake_rx:Receiver<()>,
 }
 impl PersistentExecutor{
     pub fn new(session:[u8;16],limits:PoolLimits)->EResult<Self>{
         // Reuse existing count/budget configuration validation.
         crate::pool::WorkerPool::new(session,limits)?;
-        Ok(Self{owner:Arc::new(()),session,limits,next:1,cursor:0,slots:BTreeMap::new()})
+        let (wake_tx,wake_rx)=mpsc::sync_channel(1);
+        Ok(Self{owner:Arc::new(()),session,limits,next:1,cursor:0,completion_cursor:0,slots:BTreeMap::new(),wake_tx,wake_rx})
     }
     pub fn snapshot(&self)->ExecutorSnapshot{
         ExecutorSnapshot{workers:self.slots.len(),
@@ -121,7 +147,7 @@ impl PersistentExecutor{
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Exhausted)?;
         let mut worker=Supervisor::new(self.session,self.limits.worker)?;
         worker.set_byte_budget(self.limits.bytes_per_worker)?;
-        let slot=Slot::new(worker)?;
+        let slot=Slot::new(worker,self.wake_tx.clone())?;
         self.slots.insert(id,slot);self.next=next;
         Ok(ExecutorWorkerRef{owner:Arc::clone(&self.owner),id})
     }
@@ -189,6 +215,42 @@ impl PersistentExecutor{
             },
             Err(TryRecvError::Empty)=>Ok(None),
             Err(TryRecvError::Disconnected)=>{slot.quarantine();Err(ExecutorError::Disconnected)}
+        }
+    }
+    /// Drive ready work and wait for the next independently collected result.
+    /// The exclusive coordinator admits work before entering this call. No
+    /// polling loop or unbounded notification queue is required. None means
+    /// no outstanding dispatch after pumping, or the wait deadline elapsed.
+    /// A deadline only limits waiting; it does not cancel a handler.
+    /// max_outstanding is the pump ceiling, not a retroactive cancellation
+    /// of dispatches started through the manual API.
+    pub fn wait_next(&mut self,max_outstanding:usize,fallback:&Cancellation,deadline:Instant)->Option<ExecutorEvent>{
+        loop{
+            let errors:Vec<_>=self.pump(max_outstanding,fallback).into_iter()
+                .filter_map(|(worker,result)|result.err().map(|error|(worker,error))).collect();
+            if !errors.is_empty(){return Some(ExecutorEvent::SubmissionErrors(errors))}
+            let mut ids:Vec<_>=self.slots.iter().filter_map(|(&id,s)|
+                (s.state==State::Outstanding).then_some(id)).collect();
+            if ids.is_empty(){return None}
+            let pivot=ids.partition_point(|id|*id<=self.completion_cursor);
+            ids.rotate_left(pivot);
+            for id in ids{
+                let worker=ExecutorWorkerRef{owner:Arc::clone(&self.owner),id};
+                match self.poll(&worker){
+                    Ok(Some(result))=>{self.completion_cursor=id;return Some(ExecutorEvent::Completion(result))},
+                    Ok(None)=>{},
+                    Err(error)=>{self.completion_cursor=id;return Some(ExecutorEvent::WorkerError{worker,error})},
+                }
+            }
+            let remaining=deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero(){return None}
+            // Scan before waiting. If a completion races the scan, either
+            // its notification or a preexisting one remains in the channel.
+            match self.wake_rx.recv_timeout(remaining){
+                Ok(())=>{},
+                Err(RecvTimeoutError::Timeout)=>return None,
+                Err(RecvTimeoutError::Disconnected)=>return None, // self owns a sender
+            }
         }
     }
     pub fn begin_scale_down(&mut self,r:&ExecutorWorkerRef,deadline:Instant)->EResult<()>{
