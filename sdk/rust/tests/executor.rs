@@ -1,0 +1,79 @@
+use atto_proxy::{executor::{PersistentExecutor,ExecutorError,ExecutorWorkerRef,Completion},host::{Message,Error},pool::PoolLimits,supervisor::WorkerLimits,worker::{Cancellation,DrainStatus}};
+use std::{sync::mpsc,thread,time::{Instant,Duration}};
+fn executor()->PersistentExecutor{
+    PersistentExecutor::new([1;16],PoolLimits{max_workers:2,worker:WorkerLimits{actors:2,queue:4,pending:4},bytes_per_worker:64,max_reserved_bytes:128}).unwrap()
+}
+fn msg(id:u64,v:u8)->Message{Message{request:Some(id),bytes:vec![v]}}
+fn collect(e:&mut PersistentExecutor,r:&ExecutorWorkerRef)->Completion{
+    let until=Instant::now()+Duration::from_secs(5);
+    loop{if let Some(c)=e.poll(r).unwrap(){return c}assert!(Instant::now()<until,"completion timeout");thread::yield_now();}
+}
+#[test]
+fn independent_progress_and_persistent_thread_identity(){
+    let mut e=executor();let slow=e.scale_up().unwrap();let fast=e.scale_up().unwrap();
+    let (started,seen)=mpsc::channel();let (release,wait)=mpsc::channel();
+    let a=e.register(&slow,Box::new(move|_,c|{
+        started.send(()).unwrap();wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        if c.is_cancelled(){Err(Error::Cancelled)}else{Ok(vec![1])}
+    })).unwrap();
+    let mut prior=None;
+    let b=e.register(&fast,Box::new(move|v,_|{
+        let id=thread::current().id();if let Some(old)=prior{assert_eq!(old,id)}prior=Some(id);Ok(v.to_vec())
+    })).unwrap();
+    e.send(&a,msg(1,1)).unwrap();e.send(&b,msg(1,2)).unwrap();
+    let cancel=e.cancellation(&a,1).unwrap();
+    let c=Cancellation::default();
+    assert_eq!(e.pump(2,&c).len(),2);
+    seen.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(e.try_start(&slow,&c),Err(ExecutorError::Busy));
+    assert_eq!(e.finish_scale_down(&slow),Err(ExecutorError::Busy));
+    assert_eq!(collect(&mut e,&fast).result,Ok(Some(vec![2])));
+    e.send(&b,msg(2,3)).unwrap();assert_eq!(e.try_start(&fast,&c),Ok(true));
+    assert_eq!(collect(&mut e,&fast).result,Ok(Some(vec![3])));
+    assert!(e.poll(&slow).unwrap().is_none());
+    cancel.cancel();release.send(()).unwrap();
+    assert_eq!(collect(&mut e,&slow).result,Err(ExecutorError::Host(Error::Cancelled)));
+}
+#[test]
+fn uncollected_completion_retains_dispatch_credit_and_reservation(){
+    let mut e=executor();let w=e.scale_up().unwrap();let peer=e.scale_up().unwrap();
+    let a=e.register(&w,Box::new(|b,_|Ok(b.to_vec()))).unwrap();
+    let b=e.register(&peer,Box::new(|b,_|Ok(b.to_vec()))).unwrap();
+    e.send(&a,msg(1,1)).unwrap();e.send(&b,msg(1,2)).unwrap();
+    let c=Cancellation::default();
+    assert_eq!(e.pump(1,&c).len(),1);
+    assert!(e.pump(1,&c).is_empty());
+    assert_eq!(e.snapshot().outstanding,1);
+    assert_eq!(e.snapshot().reserved_bytes,128);
+    assert!(matches!(e.scale_up(),Err(ExecutorError::Host(Error::Limit))));
+    assert_eq!(collect(&mut e,&w).result,Ok(Some(vec![1])));
+    assert_eq!(e.pump(1,&c).len(),1);
+    assert_eq!(collect(&mut e,&peer).result,Ok(Some(vec![2])));
+    e.begin_scale_down(&w,Instant::now()).unwrap();
+    assert_eq!(e.finish_scale_down(&w),Ok(DrainStatus::Drained));
+    assert_eq!(e.snapshot().reserved_bytes,64);
+    let new=e.scale_up().unwrap();assert_ne!(new.id(),w.id());
+    assert_eq!(e.send(&a,msg(2,3)),Err(ExecutorError::Host(Error::Stale)));
+}
+#[test]
+fn foreign_handles_cannot_access_equal_worker_ids(){
+    let mut a=executor();let mut b=executor();let wa=a.scale_up().unwrap();let wb=b.scale_up().unwrap();
+    assert_eq!(wa.id(),wb.id());
+    let ar=a.register(&wa,Box::new(|p,_|Ok(p.to_vec()))).unwrap();
+    assert_eq!(b.send(&ar,msg(1,1)),Err(ExecutorError::Host(Error::Stale)));
+    assert_eq!(b.try_start(&wa,&Cancellation::default()),Err(ExecutorError::Host(Error::Stale)));
+}
+#[test]
+fn unexpected_unwind_quarantines_and_keeps_reservation(){
+    struct Bomb;impl Drop for Bomb{fn drop(&mut self){panic!("synthetic destructor panic")}}
+    let mut e=executor();let w=e.scale_up().unwrap();let bomb=Bomb;
+    let a=e.register(&w,Box::new(move|_,_|{let _=&bomb;panic!("synthetic handler panic")})).unwrap();
+    e.send(&a,msg(1,1)).unwrap();e.send(&a,msg(2,2)).unwrap();
+    let token=e.cancellation(&a,2).unwrap();
+    assert_eq!(e.try_start(&w,&Cancellation::default()),Ok(true));
+    assert_eq!(collect(&mut e,&w).result,Err(ExecutorError::WorkerPanicked));
+    assert!(token.is_cancelled());
+    assert_eq!(e.snapshot().quarantined,1);
+    assert_eq!(e.snapshot().reserved_bytes,64);
+    assert_eq!(e.try_start(&w,&Cancellation::default()),Err(ExecutorError::Quarantined));
+}

@@ -44,6 +44,12 @@ pub(crate) fn discard_queued_work(&mut self){
     self.queued_bytes=0;
     self.queued_capacity=0;
 }
+/// Round-robin candidate among actors with at least one queued message.
+pub(crate) fn next_ready_actor(&self,after:u64)->Option<ActorRef>{
+    let ready=|(&id,actor):(&u64,&Actor)| (!actor.queue.is_empty()).then_some(ActorRef{id,generation:actor.generation});
+    self.actors.range((std::ops::Bound::Excluded(after),std::ops::Bound::Unbounded)).find_map(ready)
+        .or_else(||self.actors.range(..=after).find_map(ready))
+}
 pub(crate) fn has_outstanding_work(&self)->bool{
     !self.pending.is_empty() || self.actors.values().any(|actor|!actor.queue.is_empty())
 }
